@@ -1,0 +1,78 @@
+<a name="readme-top"></a>
+
+<br />
+<div align="center">
+  <img src="assets/nordath-control-icon.png" alt="Nordath Control" width="140">
+  <h3 align="center">Nordath Control</h3>
+  <p align="center">Fans, cooling, lights and USB. Nothing else.</p>
+</div>
+
+## Table of Contents
+
+- [About](#about)
+  - [Built With](#built-with)
+- [Getting Started](#getting-started)
+  - [Prerequisites](#prerequisites)
+  - [Installation](#installation)
+- [Usage](#usage)
+- [Credits](#credits)
+
+## About
+
+A control centre for a PC that does everything itself, with no big app to install: sensors (processor, graphics card, drives, network, batteries), fan control with curves, profiles and a **Smart** mode that learns your PC's cooling, a liquid cooler, lights (scenes, effects, lights that follow a temperature, the memory sticks driven directly), screen brightness, warnings, an MCP server for AI assistants, and the USB devices, which it can virtually switch off.
+
+### Built With
+
+* [![Rust](https://img.shields.io/badge/Rust-tool-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+
+## Getting Started
+
+### Prerequisites
+
+* Windows 10 or 11
+
+### Installation
+
+Download the latest `NordathControl-X.Y.Z.exe` from the [Releases](https://github.com/Nordath/nordath-control/releases) page and run it. There is nothing to install.
+
+The program is not code-signed yet, so Windows may warn: click **More info**, then **Run anyway**. It asks for administrator rights, because
+turning a USB device off and driving a graphics card's fans need them.
+
+## Usage
+
+Launch the `.exe`. Nordath Control lives in the tray and serves its interface to a Chrome (or Edge) window of its own, which opens at start and from the tray icon. Closing that window leaves Nordath Control running and driving the fans; **Quit Nordath Control** (or the tray's Exit) ends it. Nothing is reachable from the network: the interface listens on the local address only and answers only the window Nordath Control opened.
+
+| Page | What it does |
+| --- | --- |
+| Dashboard | The state of the PC at a glance: the main temperatures, loads, power and fan speeds as graphs. A temperature that is high turns red |
+| Fans | A profile bar (Smart, Auto, Silent, Balanced, Performance, and your own), a curve or a fixed speed per fan, a link to follow another fan, a test and a locate button, an **Ignore** button for a fan that reads 0 RPM (an empty header), and a warning on a fan that stalls or turns weakly |
+| Lighting | Effect, colour and brightness of each light (the motherboard, the memory sticks, the ARGB headers, the liquid cooler, the keyboard); **scenes**; one colour for **every light**; lights that **follow a temperature**; the brightness of the screens that accept it over their cable |
+| USB devices | Switch a device off so no application can read it. A controller keeps its power and its lights |
+| Processor, Graphics card, Memory, Storage, Network | One page each, as in Task Manager: the big graphs (utilization and each thread; 3D, copy, video encode and decode; memory in use; active time, speeds and response time; send and receive) and the lists beside them (base speed, caches, slots and speed of the memory, the card's driver and place on the board, each drive's size and type, the adapter's addresses) |
+| Motherboard | Temperatures, voltages, the power the PC draws, batteries |
+| Settings | Start with Windows (a scheduled task, so there is no prompt each time), warnings, and a fan profile for each program that runs |
+| Self-check | What works on this PC, what does not and what to do about it |
+| MCP | Let an AI assistant read your sensors, the last hours' history, and drive your fans, lights and screens |
+
+**Smart cooling.** A five-minute benchmark loads the processor at three levels while the fans change speed, and measures how this PC's cooling behaves. After it, Smart keeps the fans as quiet as the PC allows while the processor stays cool: it follows the processor's *power* rather than its temperature, so a short burst of work does not make the fans howl, and they slow down only after a while of calm. The graphics card's fans are left to the card while it is cool, then driven from a model that Nordath Control corrects as it runs.
+
+**Warnings.** A Windows notification when the processor passes 90 °C, the graphics card 88 °C, or a fan is asked to turn and does not. The tray icon's tooltip always shows the temperatures.
+
+What Nordath Control can drive depends on the make of the device: each has its own driver in Nordath Control. Until one exists for yours, the page says so; the Self-check lists what works. `--demo` shows the pages with made-up hardware.
+
+Not done: the RTX 5090's lighting (the card refuses every I²C transfer through NVIDIA's API), and Corsair and SteelSeries devices.
+
+## Credits
+
+The motherboard's fans, the processor's temperature and the memory's lights are read and driven through [PawnIO](https://pawnio.eu) by namazso, a signed driver that Nordath Control offers to install (a click, with the
+installer checked against a checksum), and its `LpcIO`, `AMDFamily17` and `SmbusPIIX4` modules (`rust/crates/control/assets/pawnio`, LGPL-2.1, from
+[PawnIO.Modules](https://github.com/namazso/PawnIO.Modules)). The chip's registers follow the Linux `nct6775` driver and
+[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor).
+
+See [AUTHORS.md](AUTHORS.md) for the complete list of contributors and the lineage.
+
+## License
+
+Nordath Control is free software under the [GNU General Public License v3.0](LICENSE).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>

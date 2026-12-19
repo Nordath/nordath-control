@@ -1,0 +1,21 @@
+#!/bin/sh
+# Nordath's commit rules (docs/COMMITS.md in nordath-dev): Conventional Commits, a lowercase imperative subject of at most 72 characters,
+# no ending period, no em dash, and no AI attribution of any kind (see AGENTS.md). feat, fix and perf never skip CI.
+msg="$1"
+subject=$(grep -v '^#' "$msg" | sed -n '1p')
+
+case "$subject" in "Merge "*|"Revert "*|"fixup! "*|"squash! "*) exit 0 ;; esac
+
+fail() { echo "commit-msg: $1" >&2; exit 1; }
+
+if grep -qiE "^[[:space:]]*(co-authored-by:.*(claude|anthropic|copilot|openai|chatgpt|gemini|cursor)|claude-session:)|generated with .*(claude|copilot|chatgpt|gemini)" "$msg"; then
+  fail "remove the AI attribution line (Co-Authored-By, Claude-Session, Generated with ...). Nordath commits never credit an AI agent."
+fi
+printf '%s' "$subject" | grep -qE '^(feat|fix|refactor|perf|test|style|chore|docs)(\([a-z0-9-]+\))?!?: [a-z0-9]' ||
+  fail "the subject must read '<type>(<scope>): <lowercase imperative summary>' with a type of feat, fix, refactor, perf, test, style, chore or docs."
+[ "$(printf '%s' "$subject" | wc -m)" -le 72 ] || fail "the subject is longer than 72 characters."
+printf '%s' "$subject" | sed 's/ \[skip ci\]$//' | grep -q '\.$' && fail "the subject must not end with a period."
+printf '%s' "$subject" | grep -qE '^(feat|fix|perf)' && printf '%s' "$subject" | grep -q '\[skip ci\]' &&
+  fail "feat, fix and perf commits ship behaviour: they may never carry [skip ci]."
+grep -q "$(printf '\342\200\224')" "$msg" && fail "no em dash: use a hyphen."
+exit 0

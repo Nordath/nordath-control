@@ -1,0 +1,1072 @@
+// Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
+//! The interface's server: a small HTTP server on `127.0.0.1` that serves the page (`web/`) and the few calls it makes. It can drive fans and write to
+//! the motherboard, and any page of any site open in the same browser could try to talk to it, so every request is checked:
+//!
+//! * only the loopback address is listened on, and only requests addressed to it (`Host`) are answered, which stops DNS rebinding;
+//! * the page is opened with a random key in its address; the server answers with a cookie (`HttpOnly`, `SameSite=Strict`) and every other request
+//!   must carry it;
+//! * a call that changes something must also come from the page itself (`Origin`) and be JSON.
+
+use crate::core::Core;
+use crate::hardware::{Fan, Kind, Zone};
+use crate::hub::{self, FanSetting, Hub};
+use crate::mcp::Mcp;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+const INDEX: &str = include_str!("../web/index.html");
+const STYLE: &str = include_str!("../web/app.css");
+const SCRIPT: &str = include_str!("../web/app.js");
+const ICON: &[u8] = include_bytes!("../assets/app.ico");
+
+/// A request is not read past these.
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+
+/// Everything a request can reach.
+pub struct App {
+    pub hub: Hub,
+    pub core: Arc<Core>,
+    pub mcp: Mcp,
+    /// Ends the program (the tray's Exit does the same).
+    pub quit: Box<dyn Fn() + Send + Sync>,
+}
+
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Response {
+        Response {
+            status,
+            content_type,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    fn json(status: u16, v: Value) -> Response {
+        Response::new(status, "application/json", v.to_string())
+    }
+
+    fn ok() -> Response {
+        Response::json(200, json!({"ok": true}))
+    }
+
+    fn error(status: u16, why: &str) -> Response {
+        Response::json(status, json!({"error": why}))
+    }
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A random key, as text.
+pub fn new_token() -> String {
+    crate::winapi::random_bytes(24).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether the request may be answered: `Err` carries the answer to give instead.
+fn host_ok(req: &Request, port: u16) -> bool {
+    // `nordath-control.localhost` is Nordath Control's own name: browsers send every `*.localhost` name to the machine itself, with no setting and no hosts file
+    let hosts = [format!("{HOST}:{port}"), format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    req.headers.get("host").is_some_and(|h| hosts.contains(h))
+}
+
+/// `POST /mcp`: an assistant's program, not the page. It has no cookie: it must be switched on and carry the MCP key, and a request that comes from a
+/// web page (it has an `Origin`) is refused, so a site cannot reach it through the browser.
+fn mcp_endpoint(app: &App, port: u16, req: &Request) -> Response {
+    if !host_ok(req, port) {
+        return Response::error(421, "Wrong address.");
+    }
+    if req.headers.contains_key("origin") {
+        return Response::error(403, "Not from a web page.");
+    }
+    if !app.mcp.enabled() {
+        return Response::error(403, "The MCP server is off. Turn it on in Nordath Control's MCP page.");
+    }
+    if !app.mcp.accepts(req.headers.get("authorization")) {
+        let mut r = Response::error(401, "Send the MCP key as `Authorization: Bearer <key>`.");
+        r.headers.push(("WWW-Authenticate", "Bearer".into()));
+        return r;
+    }
+    if req.method != "POST" {
+        return Response::error(405, "POST only.");
+    }
+    let Ok(message) = serde_json::from_slice::<Value>(&req.body) else {
+        return Response::json(
+            200,
+            json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}}),
+        );
+    };
+    let answers: Vec<Value> = match &message {
+        Value::Array(many) => many.iter().filter_map(|m| crate::mcp::rpc(app, m)).collect(),
+        one => crate::mcp::rpc(app, one).into_iter().collect(),
+    };
+    match (message.is_array(), answers.len()) {
+        (_, 0) => Response::new(202, "application/json", ""),
+        (false, _) => Response::json(200, answers.into_iter().next().unwrap()),
+        (true, _) => Response::json(200, Value::Array(answers)),
+    }
+}
+
+fn authorize(req: &Request, port: u16, token: &str) -> Result<(), Response> {
+    if !host_ok(req, port) {
+        return Err(Response::error(421, "Wrong address."));
+    }
+    let cookie_ok = req
+        .headers
+        .get("cookie")
+        .into_iter()
+        .flat_map(|c| c.split(';'))
+        .filter_map(|p| p.trim().strip_prefix("nordath="))
+        .any(|v| same(v, token));
+    if !cookie_ok {
+        let key_in_address =
+            req.method == "GET" && req.path == "/" && req.query.split('&').filter_map(|p| p.strip_prefix("t=")).any(|v| same(v, token));
+        if !key_in_address {
+            return Err(Response::new(
+                403,
+                "text/plain; charset=utf-8",
+                "Open Nordath Control from its tray icon: this page needs the key that Nordath Control gives the window it opens.",
+            ));
+        }
+        return Ok(());
+    }
+    if req.method == "POST" {
+        let origins = [
+            format!("http://{HOST}:{port}"),
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+        ];
+        if !req.headers.get("origin").is_some_and(|o| origins.contains(o)) {
+            return Err(Response::error(403, "Wrong origin."));
+        }
+        if !req.headers.get("content-type").is_some_and(|c| c.starts_with("application/json")) {
+            return Err(Response::error(415, "JSON only."));
+        }
+    }
+    Ok(())
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Temp => "temp",
+        Kind::Load => "load",
+        Kind::Watts => "watts",
+        Kind::Gigabytes => "gigabytes",
+        Kind::Mhz => "mhz",
+        Kind::Volts => "volts",
+        Kind::Rate => "rate",
+        Kind::Mbps => "mbps",
+        Kind::Millis => "ms",
+    }
+}
+
+fn zone_name(z: Zone) -> &'static str {
+    match z {
+        Zone::Gpu => "gpu",
+        Zone::Case => "case",
+        Zone::Cooler => "cooler",
+    }
+}
+
+fn driver_json(d: &Option<crate::hardware::driver::Driver>) -> Value {
+    use crate::hardware::driver::Driver;
+    match d {
+        None => Value::Null,
+        Some(Driver::Missing) => json!({"state": "missing"}),
+        Some(Driver::Installing) => json!({"state": "installing"}),
+        Some(Driver::RestartNeeded) => json!({"state": "restart"}),
+        Some(Driver::Failed(why)) => json!({"state": "failed", "error": why}),
+    }
+}
+
+fn test_json(t: Option<hub::TestState>) -> Value {
+    match t {
+        None => Value::Null,
+        Some(hub::TestState::Running { percent, .. }) => json!({"state": "running", "percent": percent}),
+        Some(hub::TestState::Done {
+            percent,
+            rpm,
+            reported,
+            ok,
+        }) => {
+            json!({"state": "done", "percent": percent, "rpm": rpm, "reported": reported, "ok": ok})
+        }
+    }
+}
+
+/// Everything the page shows, in one answer.
+pub fn state_json(app: &App) -> Value {
+    app.core.touch();
+    let snap = app.hub.snapshot();
+    let sensors: Vec<Value> = snap
+        .sensors
+        .iter()
+        .map(|s| json!({"id": s.id, "name": s.name, "group": s.group, "kind": kind_name(s.kind), "value": s.value, "text": s.text()}))
+        .collect();
+    let ignored = app.hub.ignored_fans();
+    let fans: Vec<Value> = snap
+        .fans
+        .iter()
+        .map(|f| {
+            json!({
+                "id": f.id, "name": f.name, "zone": zone_name(f.zone), "pump": f.pump, "rpm": f.rpm, "percent": f.percent,
+                "controllable": f.controllable, "floor": f.floor,
+                "setting": app.hub.fan_setting(&f.id).to_json(),
+                "defaultSource": hub::default_source(f, &snap.sensors).map(|s| s.id.clone()),
+                "test": test_json(app.hub.fan_test(&f.id)),
+                "health": snap.health.get(&f.id).map(|h| h.key()),
+                "ignored": ignored.contains(&f.id),
+            })
+        })
+        .collect();
+    let lights: Vec<Value> = snap
+        .lights
+        .iter()
+        .map(|z| json!({"id": z.id, "name": z.name, "device": z.device, "light": hub::light_to_json(&app.hub.light(z))}))
+        .collect();
+    json!({
+        "version": crate::VERSION,
+        "loaded": snap.loaded,
+        "error": snap.error,
+        "hot": hub::HOT,
+        "sensors": sensors,
+        "fans": fans,
+        "lights": lights,
+        "notes": snap.notes,
+        "driver": driver_json(&snap.driver),
+        "usb": app.core.json(),
+        "mcp": {"enabled": app.mcp.enabled(), "key": app.mcp.key()},
+        "smart": {
+            "made": snap.smart.made,
+            "running": snap.smart.running.as_ref().map(|r| json!({"percent": r.percent, "text": r.text, "elapsed": r.elapsed, "step": r.step,
+                "stepPercent": r.step_percent, "fans": r.fans, "load": r.load})),
+            "steps": crate::hardware::smart::STEPS,
+            "error": snap.smart.error,
+            "blocked": snap.smart.blocked,
+            "percent": snap.smart.percent,
+            "gpuPercent": snap.smart.gpu_percent,
+            "trim": snap.smart.trim,
+            "target": snap.smart.target,
+            "seconds": crate::hardware::smart::total_seconds(),
+        },
+        "options": {"autostart": app.hub.options().0, "alerts": app.hub.options().1},
+        "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
+        "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json())},
+        "rules": app.hub.rules().iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
+        "monitors": app.hub.monitors().iter().map(|m| json!({"id": m.id, "name": m.name, "percent": m.percent})).collect::<Vec<_>>(),
+        "check": checks_json(app, &snap),
+        "facts": snap.facts.iter().map(|f| json!({"group": f.group, "label": f.label, "value": f.value})).collect::<Vec<_>>(),
+        "profiles": {
+            "builtin": hub::PROFILES.iter().map(|(k, n)| json!({"key": k, "name": n})).collect::<Vec<_>>(),
+            "own": app.hub.profile_names().0,
+            "current": app.hub.profile_names().1,
+        },
+    })
+}
+
+/// The self-check, as the page and the assistants read it.
+fn checks_json(app: &App, snap: &hub::Snapshot) -> Value {
+    let (autostart, alerts) = app.hub.options();
+    let checks = crate::selfcheck::run(
+        snap,
+        &crate::selfcheck::Facts {
+            elevated: crate::winapi::is_elevated(),
+            autostart,
+            alerts,
+        },
+    );
+    json!({"worst": crate::selfcheck::worst(&checks).name(), "items": checks.iter().map(|c| c.to_json()).collect::<Vec<_>>()})
+}
+
+fn fan_of<'a>(fans: &'a [Fan], id: &str) -> Option<&'a Fan> {
+    fans.iter().find(|f| f.id == id)
+}
+
+fn body_json(req: &Request) -> Result<Value, Response> {
+    serde_json::from_slice(&req.body).map_err(|_| Response::error(400, "That is not JSON."))
+}
+
+fn route(app: &App, req: &Request) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => {
+            let mut r = Response::new(200, "text/html; charset=utf-8", INDEX);
+            // the key is in the cookie now: the address is brought back to its plain form
+            r.headers.push(("Cache-Control", "no-store".into()));
+            r
+        }
+        ("GET", "/app.css") => Response::new(200, "text/css; charset=utf-8", STYLE),
+        ("GET", "/app.js") => Response::new(200, "text/javascript; charset=utf-8", SCRIPT),
+        ("GET", "/icon.ico") => Response::new(200, "image/x-icon", ICON),
+        ("GET", "/api/state") => Response::json(200, state_json(app)),
+        ("POST", "/api/fan") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let snap = app.hub.snapshot();
+            match fan_of(&snap.fans, id) {
+                Some(f) if f.controllable => {
+                    let setting: FanSetting = FanSetting::from_json(v.get("setting").unwrap_or(&Value::Null));
+                    app.hub.set_fan_setting(id, setting);
+                    Response::ok()
+                }
+                Some(_) => Response::error(400, "This fan can be read but not driven."),
+                None => Response::error(404, "No such fan."),
+            }
+        }
+        ("POST", "/api/fan/locate") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let snap = app.hub.snapshot();
+            match fan_of(&snap.fans, id) {
+                Some(f) if f.controllable && !f.pump => {
+                    app.hub.locate_fan(id);
+                    Response::ok()
+                }
+                Some(_) => Response::error(400, "This fan cannot be found that way."),
+                None => Response::error(404, "No such fan."),
+            }
+        }
+        ("POST", "/api/fan/ignore") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let snap = app.hub.snapshot();
+            match (fan_of(&snap.fans, id), v.get("ignore").and_then(Value::as_bool)) {
+                (Some(_), Some(ignore)) => {
+                    app.hub.ignore_fan(id, ignore);
+                    Response::ok()
+                }
+                (None, _) => Response::error(404, "No such fan."),
+                (_, None) => Response::error(400, "Say whether to ignore it."),
+            }
+        }
+        ("POST", "/api/fan/test") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let percent = v.get("percent").and_then(Value::as_u64).unwrap_or(50).min(100) as u8;
+            let snap = app.hub.snapshot();
+            match fan_of(&snap.fans, id) {
+                Some(f) if f.controllable => {
+                    app.hub.test_fan(id, percent);
+                    Response::ok()
+                }
+                Some(_) => Response::error(400, "This fan can be read but not driven."),
+                None => Response::error(404, "No such fan."),
+            }
+        }
+        ("POST", "/api/options") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match app.hub.set_options(
+                v.get("autostart").and_then(Value::as_bool),
+                v.get("alerts").and_then(Value::as_bool),
+            ) {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/scene") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+            let done = match v.get("action").and_then(Value::as_str) {
+                Some("save") => app.hub.save_scene(name),
+                Some("apply") => app.hub.apply_scene(name),
+                Some("delete") => {
+                    app.hub.delete_scene(name);
+                    Ok(())
+                }
+                _ => Err("Unknown action.".into()),
+            };
+            match done {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/follow") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let on = v.get("on").and_then(Value::as_bool).unwrap_or(false);
+            let rule = v.get("rule").filter(|r| !r.is_null());
+            let follow = rule.and_then(crate::automation::Follow::from_json);
+            if rule.is_some() && follow.is_none() {
+                return Response::error(400, "That is not a usable range.");
+            }
+            if follow
+                .as_ref()
+                .is_some_and(|f| !app.hub.snapshot().sensors.iter().any(|s| s.id == f.sensor && s.kind == Kind::Temp))
+            {
+                return Response::error(400, "That is not a temperature Nordath Control reads.");
+            }
+            app.hub.set_follow(follow, on);
+            Response::ok()
+        }
+        ("POST", "/api/rules") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if let Some(p) = v.get("remove").and_then(Value::as_str) {
+                app.hub.remove_rule(p);
+                return Response::ok();
+            }
+            let (process, profile) = (
+                v.get("process").and_then(Value::as_str).unwrap_or_default(),
+                v.get("profile").and_then(Value::as_str).unwrap_or_default(),
+            );
+            match app.hub.add_rule(process, profile) {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/monitor") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let Some(percent) = v.get("percent").and_then(Value::as_u64) else {
+                return Response::error(400, "Say how bright.");
+            };
+            match app.hub.set_monitor(id, percent.min(100) as u8) {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/smart") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let done = match v.get("action").and_then(Value::as_str) {
+                Some("start") => app.hub.start_benchmark(),
+                Some("cancel") => {
+                    app.hub.cancel_benchmark();
+                    Ok(())
+                }
+                Some("forget") => {
+                    app.hub.forget_calibration();
+                    Ok(())
+                }
+                _ => Err("Unknown action.".into()),
+            };
+            match done {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/profile") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+            let done = match v.get("action").and_then(Value::as_str) {
+                Some("apply") => app.hub.apply_profile(name),
+                Some("save") => app.hub.save_profile(name),
+                Some("delete") => {
+                    app.hub.delete_profile(name);
+                    Ok(())
+                }
+                _ => Err("Unknown action.".into()),
+            };
+            match done {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/light") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            if id == "*" {
+                return match v.get("light").and_then(hub::light_from_json) {
+                    Some(light) => {
+                        app.hub.set_all_lights(light);
+                        Response::ok()
+                    }
+                    None => Response::error(400, "That is not a light."),
+                };
+            }
+            let snap = app.hub.snapshot();
+            let known = snap.lights.iter().any(|z| z.id == id);
+            match (known, v.get("light").and_then(hub::light_from_json)) {
+                (true, Some(light)) => {
+                    app.hub.set_light(id, light);
+                    Response::ok()
+                }
+                (false, _) => Response::error(404, "No such light."),
+                (_, None) => Response::error(400, "That is not a light."),
+            }
+        }
+        ("POST", "/api/usb") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let Some(blocked) = v.get("blocked").and_then(Value::as_bool) else {
+                return Response::error(400, "Say whether to block or unblock.");
+            };
+            match app.core.request_block(id, blocked) {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/usb/unblock-all") => {
+            app.core.unblock_all();
+            Response::ok()
+        }
+        ("POST", "/api/driver/install") => {
+            app.hub.install_driver();
+            Response::ok()
+        }
+        ("POST", "/api/update/check") => {
+            app.core.check_for_update(true);
+            Response::ok()
+        }
+        ("POST", "/api/update/run") => {
+            app.core.run_update();
+            Response::ok()
+        }
+        ("POST", "/api/update/cancel") => {
+            app.core.cancel_update();
+            Response::ok()
+        }
+        ("POST", "/api/update/dismiss") => {
+            app.core.dismiss_update();
+            Response::ok()
+        }
+        ("POST", "/api/update/page") => {
+            app.core.open_release_page();
+            Response::ok()
+        }
+        ("POST", "/api/mcp") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if let Some(on) = v.get("enabled").and_then(Value::as_bool) {
+                app.mcp.set_enabled(on);
+            }
+            if v.get("newKey").and_then(Value::as_bool) == Some(true) {
+                app.mcp.set_key(new_token());
+            }
+            Response::ok()
+        }
+        ("POST", "/api/quit") => {
+            (app.quit)();
+            Response::ok()
+        }
+        ("GET", _) => Response::new(404, "text/plain; charset=utf-8", "Not found."),
+        _ => Response::error(405, "Not allowed."),
+    }
+}
+
+/// The answer to a request, checks included.
+pub fn handle(app: &App, port: u16, token: &str, req: &Request) -> Response {
+    if req.path == "/mcp" {
+        return mcp_endpoint(app, port, req);
+    }
+    let mut resp = match authorize(req, port, token) {
+        Err(r) => r,
+        Ok(()) if req.method == "GET" && req.path == "/" && req.query.contains("t=") => {
+            // a visit with the key: it becomes the cookie (replacing one of an earlier run: cookies ignore the port) and the address loses it
+            let mut r = Response::new(302, "text/plain; charset=utf-8", "");
+            r.headers.push(("Location", "/".into()));
+            r.headers.push((
+                "Set-Cookie",
+                format!("nordath={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"),
+            ));
+            r
+        }
+        Ok(()) => route(app, req),
+    };
+    resp.headers.push((
+        "Content-Security-Policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            .into(),
+    ));
+    resp.headers.push(("X-Content-Type-Options", "nosniff".into()));
+    resp.headers.push(("Referrer-Policy", "no-referrer".into()));
+    resp.headers.push(("Cache-Control", "no-store".into()));
+    resp
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        401 => "Unauthorized",
+        302 => "Found",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        415 => "Unsupported Media Type",
+        421 => "Misdirected Request",
+        _ => "Error",
+    }
+}
+
+/// Reads one request; `None` when the connection ended or sent something that is not a request.
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
+    let mut line = String::new();
+    let mut head = 0;
+    reader.read_line(&mut line).ok().filter(|n| *n > 0)?;
+    head += line.len();
+    let mut parts = line.split_whitespace();
+    let (method, target) = (parts.next()?.to_string(), parts.next()?.to_string());
+    let (path, query) = target
+        .split_once('?')
+        .map(|(p, q)| (p.to_string(), q.to_string()))
+        .unwrap_or((target, String::new()));
+    let mut headers = HashMap::new();
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).ok().filter(|n| *n > 0)?;
+        head += h.len();
+        if head > MAX_HEAD {
+            return None;
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        let (k, v) = h.split_once(':')?;
+        headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+    }
+    let length: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if length > MAX_BODY {
+        return None;
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).ok()?;
+    Some(Request {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn serve(app: Arc<App>, port: u16, token: String, stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(mut out) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(stream);
+    while let Some(req) = read_request(&mut reader) {
+        let resp = handle(&app, port, &token, &req);
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+            resp.status,
+            reason(resp.status),
+            resp.content_type,
+            resp.body.len()
+        );
+        for (k, v) in &resp.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        if out.write_all(head.as_bytes()).is_err() || out.write_all(&resp.body).is_err() {
+            return;
+        }
+    }
+}
+
+/// The name the interface is opened under.
+pub const HOST: &str = "nordath-control.localhost";
+
+/// The port Nordath Control keeps to, so that the address is the same from one run to the next (a bookmark, the browser's history).
+pub const PORT: u16 = 47615;
+
+/// Starts listening on the loopback address, on `preferred` when it is free (0 or taken: any free port); the port.
+pub fn start(app: Arc<App>, token: String, preferred: u16) -> std::io::Result<u16> {
+    let listener = TcpListener::bind(("127.0.0.1", preferred)).or_else(|_| TcpListener::bind("127.0.0.1:0"))?;
+    let port = listener.local_addr()?.port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (app, token) = (app.clone(), token.clone());
+            std::thread::spawn(move || serve(app, port, token, stream));
+        }
+    });
+    Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Demo;
+    use crate::http::fake::FakeHttp;
+
+    const TOKEN: &str = "k3y";
+    const PORT: u16 = 4711;
+
+    fn app() -> App {
+        let hw: Arc<dyn crate::hardware::Hardware> = Arc::new(crate::hardware::Demo::new());
+        let core = Core::new(Arc::new(Demo::new()), Arc::new(FakeHttp::default()), hw.clone());
+        core.list();
+        let hub = Hub::start(hw, None);
+        for _ in 0..100 {
+            if hub.snapshot().loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        App {
+            hub,
+            core,
+            mcp: Mcp::open("m".repeat(48), None),
+            quit: Box::new(|| {}),
+        }
+    }
+
+    fn get(path: &str, headers: &[(&str, &str)]) -> Request {
+        request("GET", path, headers, b"")
+    }
+
+    fn request(method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let mut h: HashMap<String, String> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        h.entry("host".into()).or_insert(format!("127.0.0.1:{PORT}"));
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: query.into(),
+            headers: h,
+            body: body.to_vec(),
+        }
+    }
+
+    fn post(path: &str, body: &str) -> Request {
+        request(
+            "POST",
+            path,
+            &[
+                ("cookie", "nordath=k3y"),
+                ("origin", "http://127.0.0.1:4711"),
+                ("content-type", "application/json"),
+            ],
+            body.as_bytes(),
+        )
+    }
+
+    fn status(app: &App, req: Request) -> u16 {
+        handle(app, PORT, TOKEN, &req).status
+    }
+
+    #[test]
+    fn the_page_needs_the_key_and_the_key_becomes_a_cookie() {
+        let app = app();
+        assert_eq!(status(&app, get("/", &[])), 403);
+        assert_eq!(status(&app, get("/?t=wrong", &[])), 403);
+        let r = handle(&app, PORT, TOKEN, &get("/?t=k3y", &[]));
+        assert_eq!(r.status, 302);
+        assert!(r
+            .headers
+            .iter()
+            .any(|(k, v)| *k == "Set-Cookie" && v.contains("HttpOnly") && v.contains("SameSite=Strict")));
+        assert_eq!(status(&app, get("/", &[("cookie", "nordath=k3y")])), 200);
+        assert_eq!(status(&app, get("/app.js", &[("cookie", "other=1; nordath=k3y")])), 200);
+        // a cookie left by an earlier run (cookies ignore the port) must not stop the new key from replacing it
+        assert_eq!(status(&app, get("/?t=k3y", &[("cookie", "nordath=old")])), 302);
+        // the key in an address is no use for the rest
+        assert_eq!(status(&app, get("/api/state?t=k3y", &[])), 403);
+    }
+
+    #[test]
+    fn nordath_localhost_is_answered() {
+        let app = app();
+        let mut r = get("/", &[("cookie", "nordath=k3y")]);
+        r.headers.insert("host".into(), format!("nordath-control.localhost:{PORT}"));
+        assert_eq!(status(&app, r), 200);
+    }
+
+    #[test]
+    fn another_address_is_refused_even_with_the_key() {
+        let app = app();
+        let mut r = get("/", &[("cookie", "nordath=k3y")]);
+        r.headers.insert("host".into(), "evil.example:4711".into());
+        assert_eq!(status(&app, r), 421);
+        let mut r = get("/", &[("cookie", "nordath=k3y")]);
+        r.headers.insert("host".into(), "127.0.0.1:1".into());
+        assert_eq!(status(&app, r), 421);
+    }
+
+    #[test]
+    fn a_change_must_come_from_the_page_itself() {
+        let app = app();
+        let body = br#"{"id":"x","blocked":false}"#;
+        let ok = [("cookie", "nordath=k3y"), ("content-type", "application/json")];
+        assert_eq!(status(&app, request("POST", "/api/usb", &ok, body)), 403, "no origin");
+        let other = [
+            ("cookie", "nordath=k3y"),
+            ("content-type", "application/json"),
+            ("origin", "http://evil.example"),
+        ];
+        assert_eq!(status(&app, request("POST", "/api/usb", &other, body)), 403);
+        let form = [
+            ("cookie", "nordath=k3y"),
+            ("content-type", "text/plain"),
+            ("origin", "http://127.0.0.1:4711"),
+        ];
+        assert_eq!(status(&app, request("POST", "/api/usb", &form, body)), 415);
+        let nokey = [("content-type", "application/json"), ("origin", "http://127.0.0.1:4711")];
+        assert_eq!(status(&app, request("POST", "/api/usb", &nokey, body)), 403);
+    }
+
+    #[test]
+    fn the_state_describes_the_machine() {
+        let app = app();
+        let r = handle(&app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")]));
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert!(v["sensors"].as_array().unwrap().iter().any(|s| s["kind"] == "temp"));
+        assert!(v["fans"][0]["setting"]["curve"].as_array().unwrap().len() >= 2);
+        assert!(v["lights"].as_array().is_some_and(|l| !l.is_empty()));
+        assert!(v["usb"]["devices"].as_array().is_some_and(|d| !d.is_empty()));
+        assert_eq!(v["hot"], 85.0);
+        let csp = r.headers.iter().find(|(k, _)| *k == "Content-Security-Policy").unwrap();
+        assert!(csp.1.contains("default-src 'none'"));
+    }
+
+    #[test]
+    fn a_fan_and_a_light_are_set_and_a_wrong_one_is_refused() {
+        let app = app();
+        let state: Value =
+            serde_json::from_slice(&handle(&app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")])).body).unwrap();
+        let fan = state["fans"][0]["id"].as_str().unwrap().to_string();
+        let setting = json!({"mode": "fixed", "fixed": 70, "curve": [[30, 30], [80, 100]]});
+        assert_eq!(
+            status(&app, post("/api/fan", &json!({"id": fan, "setting": setting}).to_string())),
+            200
+        );
+        assert_eq!(app.hub.fan_setting(&fan).fixed, 70);
+        assert_eq!(
+            status(&app, post("/api/fan", &json!({"id": "nope", "setting": setting}).to_string())),
+            404
+        );
+        assert_eq!(status(&app, post("/api/fan", "not json")), 400);
+        let light = state["lights"][0]["id"].as_str().unwrap().to_string();
+        let l = json!({"effect": "static", "color": [1, 2, 3], "brightness": 40});
+        assert_eq!(status(&app, post("/api/light", &json!({"id": light, "light": l}).to_string())), 200);
+        assert_eq!(
+            status(
+                &app,
+                post("/api/light", &json!({"id": light, "light": {"effect": "disco"}}).to_string())
+            ),
+            400
+        );
+        assert_eq!(
+            status(&app, post("/api/light", &json!({"id": "nope", "light": l}).to_string())),
+            404
+        );
+    }
+
+    #[test]
+    fn a_keyboard_cannot_be_blocked_through_the_server() {
+        let app = app();
+        let state: Value =
+            serde_json::from_slice(&handle(&app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")])).body).unwrap();
+        let keyboard = state["usb"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["protected"] == true)
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(
+            status(&app, post("/api/usb", &json!({"id": keyboard, "blocked": true}).to_string())),
+            400
+        );
+    }
+
+    #[test]
+    fn tokens_are_long_and_different() {
+        assert_eq!(new_token().len(), 48);
+        assert_ne!(new_token(), new_token());
+        assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab"));
+    }
+
+    #[test]
+    fn the_mcp_endpoint_needs_to_be_on_and_the_key_and_no_web_page() {
+        let app = app();
+        let host = [("host", "127.0.0.1:4711")];
+        let call = |headers: &[(&str, &str)], body: &str| {
+            let mut h = host.to_vec();
+            h.extend_from_slice(headers);
+            handle(&app, PORT, TOKEN, &request("POST", "/mcp", &h, body.as_bytes()))
+        };
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let key = [("authorization", "Bearer mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm")];
+        assert_eq!(call(&key, list).status, 403, "off by default");
+        app.mcp.set_enabled(true);
+        assert_eq!(call(&[], list).status, 401);
+        assert_eq!(call(&[("authorization", "Bearer nope")], list).status, 401);
+        assert_eq!(
+            call(&[("authorization", key[0].1), ("origin", "http://evil.example")], list).status,
+            403
+        );
+        let r = call(&key, list);
+        assert_eq!(r.status, 200);
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        assert!(v["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "set_light"));
+        // a notification gets no answer
+        assert_eq!(call(&key, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).status, 202);
+        // a light can be set
+        let state: Value =
+            serde_json::from_slice(&handle(&app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")])).body).unwrap();
+        let id = state["lights"][0]["id"].as_str().unwrap().to_string();
+        let set = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_light","arguments":{"id": id, "effect":"strobe","color":"#102030"}}});
+        let v: Value = serde_json::from_slice(&call(&key, &set.to_string()).body).unwrap();
+        assert!(v["result"]["isError"].is_null());
+    }
+
+    fn state_of(app: &App) -> Value {
+        serde_json::from_slice(&handle(app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")])).body).unwrap()
+    }
+
+    #[test]
+    fn scenes_rules_follow_and_screens_are_driven_through_the_api() {
+        let app = app();
+        // one light for every light, then a scene of it
+        let all = json!({"id": "*", "light": {"effect": "static", "color": [1, 2, 3], "brightness": 50}});
+        assert_eq!(status(&app, post("/api/light", &all.to_string())), 200);
+        assert_eq!(
+            status(
+                &app,
+                post("/api/light", &json!({"id": "*", "light": {"effect": "disco"}}).to_string())
+            ),
+            400
+        );
+        assert_eq!(status(&app, post("/api/scene", r#"{"action":"save","name":"Night"}"#)), 200);
+        assert_eq!(status(&app, post("/api/scene", r#"{"action":"save","name":""}"#)), 400);
+        assert_eq!(status(&app, post("/api/scene", r#"{"action":"apply","name":"nope"}"#)), 400);
+        assert_eq!(status(&app, post("/api/scene", r#"{"action":"apply","name":"Night"}"#)), 200);
+        assert_eq!(state_of(&app)["scenes"][0]["name"], "Night");
+        assert_eq!(status(&app, post("/api/scene", r#"{"action":"delete","name":"Night"}"#)), 200);
+        assert!(state_of(&app)["scenes"].as_array().unwrap().is_empty());
+        // a program rule
+        assert_eq!(
+            status(&app, post("/api/rules", r#"{"process":"Game.exe","profile":"performance"}"#)),
+            200
+        );
+        assert_eq!(status(&app, post("/api/rules", r#"{"process":"Game.exe","profile":"nope"}"#)), 400);
+        assert_eq!(state_of(&app)["rules"][0]["process"], "game.exe");
+        assert_eq!(status(&app, post("/api/rules", r#"{"remove":"game.exe"}"#)), 200);
+        assert!(state_of(&app)["rules"].as_array().unwrap().is_empty());
+        // lights that follow a temperature: only a temperature Nordath Control reads, and a range that makes sense
+        let rule = json!({"sensor": "cpu-temp", "low": 40, "high": 80, "cool": [0, 0, 255], "hot": [255, 0, 0]});
+        assert_eq!(
+            status(&app, post("/api/follow", &json!({"on": true, "rule": rule}).to_string())),
+            200
+        );
+        assert_eq!(state_of(&app)["follow"]["on"], true);
+        let load = json!({"sensor": "cpu-load", "low": 40, "high": 80, "cool": [0, 0, 255], "hot": [255, 0, 0]});
+        assert_eq!(
+            status(&app, post("/api/follow", &json!({"on": true, "rule": load}).to_string())),
+            400
+        );
+        let backwards = json!({"sensor": "cpu-temp", "low": 80, "high": 40, "cool": [0, 0, 255], "hot": [255, 0, 0]});
+        assert_eq!(
+            status(&app, post("/api/follow", &json!({"on": true, "rule": backwards}).to_string())),
+            400
+        );
+        assert_eq!(status(&app, post("/api/follow", r#"{"on":false}"#)), 200);
+        assert_eq!(state_of(&app)["follow"]["on"], false);
+        // a screen
+        let st = state_of(&app);
+        assert_eq!(st["monitors"][0]["id"], "mon0");
+        assert_eq!(status(&app, post("/api/monitor", r#"{"id":"mon0","percent":30}"#)), 200);
+        assert_eq!(status(&app, post("/api/monitor", r#"{"id":"mon9","percent":30}"#)), 400);
+        assert_eq!(status(&app, post("/api/monitor", r#"{"id":"mon0"}"#)), 400);
+        // the self-check is there
+        assert!(st["check"]["items"].as_array().unwrap().len() > 5);
+    }
+
+    #[test]
+    fn a_fan_can_be_ignored_and_watched_again() {
+        let app = app();
+        let st = state_of(&app);
+        let id = st["fans"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(st["fans"][0]["ignored"], false);
+        assert_eq!(
+            status(&app, post("/api/fan/ignore", &json!({"id": id, "ignore": true}).to_string())),
+            200
+        );
+        assert_eq!(state_of(&app)["fans"][0]["ignored"], true);
+        assert_eq!(
+            status(&app, post("/api/fan/ignore", &json!({"id": id, "ignore": false}).to_string())),
+            200
+        );
+        assert_eq!(state_of(&app)["fans"][0]["ignored"], false);
+        assert_eq!(status(&app, post("/api/fan/ignore", r#"{"id":"nope","ignore":true}"#)), 404);
+        assert_eq!(status(&app, post("/api/fan/ignore", &json!({"id": id}).to_string())), 400);
+    }
+
+    #[test]
+    fn an_assistant_can_read_the_history_and_the_check_and_set_all_lights() {
+        let app = app();
+        app.mcp.set_enabled(true);
+        let key = [
+            ("host", "127.0.0.1:4711"),
+            ("authorization", "Bearer mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"),
+        ];
+        let call = |name: &str, args: Value| -> Value {
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+            serde_json::from_slice(&handle(&app, PORT, TOKEN, &request("POST", "/mcp", &key, body.to_string().as_bytes())).body).unwrap()
+        };
+        let list = call("self_check", json!({}));
+        assert!(list["result"]["isError"].is_null());
+        let kept = call("get_history", json!({}));
+        assert!(kept["result"]["content"][0]["text"].as_str().unwrap().contains("kept"));
+        let lights = call("set_all_lights", json!({"effect": "static", "color": "#102030"}));
+        assert!(lights["result"]["isError"].is_null());
+        assert_eq!(
+            call("set_all_lights", json!({"effect": "static", "color": "red"}))["result"]["isError"],
+            true
+        );
+        assert_eq!(call("apply_scene", json!({"name": "nope"}))["result"]["isError"], true);
+        assert_eq!(call("set_fan", json!({"id": "x", "mode": "smart"}))["result"]["isError"], true);
+        assert!(call("get_monitors", json!({}))["result"]["isError"].is_null());
+    }
+}

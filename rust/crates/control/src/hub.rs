@@ -1,0 +1,2235 @@
+// Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
+//! The hub: a thread that reads the hardware every second or so, keeps what the player chose (the speed of each fan, the colour of each light),
+//! and makes the hardware match. The window only reads a [`Snapshot`] and writes choices; the control goes on while the window is hidden in the
+//! tray, which is the whole point of a fan curve.
+
+use crate::alerts::{self, Alerter, Health};
+use crate::automation::{self, Follow, Rule, Scene};
+use crate::hardware::smart::{self, Calibration, Controller, GpuCooling, Run};
+use crate::hardware::{Effect, Fan, Hardware, Kind, Light, LightZone, Sensor, Zone};
+use crate::history::{self, History};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How often the hardware is read.
+const TICK: Duration = Duration::from_millis(1500);
+/// How many readings are kept for the little graphs.
+const HISTORY: usize = 80;
+/// At this temperature, whatever was chosen, a fan goes to full speed.
+pub const HOT: f32 = 85.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The device's own curve.
+    Auto,
+    Fixed,
+    Curve,
+    /// Nordath Control's own algorithm: as quiet as the PC allows (see `hardware/smart.rs`).
+    Smart,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 4] = [Mode::Auto, Mode::Fixed, Mode::Curve, Mode::Smart];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Auto => "Auto",
+            Mode::Fixed => "Fixed",
+            Mode::Curve => "Curve",
+            Mode::Smart => "Smart",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Fixed => "fixed",
+            Mode::Curve => "curve",
+            Mode::Smart => "smart",
+        }
+    }
+}
+
+/// What the player chose for one fan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FanSetting {
+    pub mode: Mode,
+    pub fixed: u8,
+    /// The temperature the curve follows (a sensor's id); None picks the one that fits the fan.
+    pub source: Option<String>,
+    /// `(degrees, percent)`, from cold to hot.
+    pub curve: Vec<(f32, u8)>,
+    /// The id of another fan whose choice this one copies (several fans on one curve); the fan's own floor still holds.
+    pub follow: Option<String>,
+}
+
+impl Default for FanSetting {
+    fn default() -> Self {
+        FanSetting {
+            mode: Mode::Auto,
+            fixed: 50,
+            source: None,
+            curve: default_curve(),
+            follow: None,
+        }
+    }
+}
+
+impl FanSetting {
+    pub fn to_json(&self) -> Value {
+        json!({"mode": self.mode.key(), "fixed": self.fixed, "source": self.source,
+               "follow": self.follow,
+               "curve": self.curve.iter().map(|(t, p)| json!([t, p])).collect::<Vec<_>>()})
+    }
+
+    /// Reads what `to_json` wrote; whatever does not make sense is left out, so an edited file or a wrong request never does harm.
+    pub fn from_json(f: &Value) -> FanSetting {
+        let mode = Mode::ALL
+            .into_iter()
+            .find(|m| Some(m.key()) == f.get("mode").and_then(Value::as_str));
+        let mut curve: Vec<(f32, u8)> = f
+            .get("curve")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|p| Some((p.get(0)?.as_f64()? as f32, p.get(1)?.as_u64()?.min(100) as u8)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+        curve.dedup_by(|a, b| (a.0 - b.0).abs() < 0.5);
+        if curve.len() < 2 || curve.len() > 12 {
+            curve = default_curve();
+        }
+        FanSetting {
+            mode: mode.unwrap_or(Mode::Auto),
+            fixed: f.get("fixed").and_then(Value::as_u64).unwrap_or(50).min(100) as u8,
+            source: f.get("source").and_then(Value::as_str).map(str::to_string),
+            curve,
+            follow: f
+                .get("follow")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+pub fn light_to_json(l: &Light) -> Value {
+    json!({"effect": l.effect.key(), "color": l.color, "color2": l.color2, "brightness": l.brightness})
+}
+
+pub fn light_from_json(l: &Value) -> Option<Light> {
+    let rgb = |c: &Value| {
+        let c = c.as_array()?;
+        Some([
+            c.first()?.as_u64()?.min(255) as u8,
+            c.get(1)?.as_u64()?.min(255) as u8,
+            c.get(2)?.as_u64()?.min(255) as u8,
+        ])
+    };
+    let color = l.get("color").and_then(rgb)?;
+    let effect = l.get("effect").and_then(Value::as_str).and_then(Effect::from_key)?;
+    let brightness = l.get("brightness").and_then(Value::as_u64).unwrap_or(80).min(100) as u8;
+    let color2 = l.get("color2").and_then(rgb).unwrap_or([0; 3]);
+    Some(Light {
+        effect,
+        color,
+        color2,
+        brightness,
+    })
+}
+
+pub fn default_curve() -> Vec<(f32, u8)> {
+    vec![(30.0, 30), (50.0, 40), (65.0, 60), (75.0, 85), (85.0, 100)]
+}
+
+/// The speed a curve gives at `temp`: a straight line between its points, flat before the first and after the last.
+pub fn curve_percent(curve: &[(f32, u8)], temp: f32) -> u8 {
+    let (Some(first), Some(last)) = (curve.first(), curve.last()) else {
+        return 100;
+    };
+    if temp <= first.0 {
+        return first.1;
+    }
+    if temp >= last.0 {
+        return last.1;
+    }
+    for w in curve.windows(2) {
+        let ((t0, p0), (t1, p1)) = (w[0], w[1]);
+        if temp <= t1 {
+            let f = if t1 > t0 { (temp - t0) / (t1 - t0) } else { 1.0 };
+            return (p0 as f32 + (p1 as f32 - p0 as f32) * f).round() as u8;
+        }
+    }
+    last.1
+}
+
+/// The temperature sensor that fits a fan best: the card's for a card's fans, the liquid's for a cooler, else the processor's.
+pub fn default_source<'a>(fan: &Fan, sensors: &'a [Sensor]) -> Option<&'a Sensor> {
+    let temps: Vec<&Sensor> = sensors.iter().filter(|s| s.kind == Kind::Temp).collect();
+    let prefer = match fan.zone {
+        Zone::Gpu => "gpu",
+        Zone::Cooler => "liquid",
+        Zone::Case => "cpu",
+    };
+    temps.iter().find(|s| s.id.starts_with(prefer)).or(temps.first()).copied()
+}
+
+/// The speed to ask of a fan, or None to leave it to the device. Never under the fan's floor, and full speed when it is hot. A curve whose
+/// temperature cannot be read hands the fan back to the device rather than guess.
+pub fn target(setting: &FanSetting, fan: &Fan, sensors: &[Sensor]) -> Option<u8> {
+    match setting.mode {
+        Mode::Auto => None,
+        Mode::Fixed => Some(setting.fixed.clamp(fan.floor, 100)),
+        // the algorithm drives the case and cooler fans (see `smart_target`); a card's fans have no model, so they follow the usual curve
+        Mode::Smart if fan.zone != Zone::Gpu => None,
+        Mode::Smart | Mode::Curve => {
+            let curve = if setting.mode == Mode::Smart {
+                default_curve()
+            } else {
+                setting.curve.clone()
+            };
+            let setting = &FanSetting { curve, ..setting.clone() };
+            let source = setting
+                .source
+                .as_deref()
+                .and_then(|id| sensors.iter().find(|s| s.id == id))
+                .or_else(|| default_source(fan, sensors))?;
+            let p = curve_percent(&setting.curve, source.value).max(fan.floor);
+            Some(if source.value >= HOT { 100 } else { p.min(100) })
+        }
+    }
+}
+
+/// What a fan is really asked to do: its own choice, or the choice of the fan it follows (one step, never a chain, so that a loop cannot happen).
+/// A curve that follows another fan keeps the temperature that fan's would have used.
+pub fn effective(settings: &HashMap<String, FanSetting>, fans: &[Fan], sensors: &[Sensor], id: &str) -> Option<FanSetting> {
+    let own = settings.get(id)?;
+    let Some(leader_id) = own.follow.as_deref().filter(|l| *l != id) else {
+        return Some(own.clone());
+    };
+    let (Some(leader), Some(leader_fan)) = (settings.get(leader_id), fans.iter().find(|f| f.id == leader_id)) else {
+        return Some(FanSetting {
+            follow: None,
+            ..own.clone()
+        });
+    };
+    let mut copy = FanSetting {
+        follow: None,
+        ..leader.clone()
+    };
+    if copy.mode == Mode::Curve && copy.source.is_none() {
+        copy.source = default_source(leader_fan, sensors).map(|s| s.id.clone());
+    }
+    Some(copy)
+}
+
+/// The profiles that come with Nordath Control: `(key, name)`.
+pub const PROFILES: [(&str, &str); 5] = [
+    ("smart", "Smart"),
+    ("auto", "Auto"),
+    ("silent", "Silent"),
+    ("balanced", "Balanced"),
+    ("performance", "Performance"),
+];
+
+/// The settings a built-in profile gives to every fan Nordath Control can drive. Auto hands them all back to their devices.
+pub fn builtin_profile(key: &str, fans: &[Fan]) -> Option<HashMap<String, FanSetting>> {
+    let curve: Vec<(f32, u8)> = match key {
+        "auto" | "smart" => Vec::new(),
+        "silent" => vec![(30.0, 20), (50.0, 30), (65.0, 45), (75.0, 65), (85.0, 100)],
+        "balanced" => default_curve(),
+        "performance" => vec![(30.0, 40), (45.0, 60), (60.0, 80), (70.0, 100)],
+        _ => return None,
+    };
+    Some(
+        fans.iter()
+            .filter(|f| f.controllable)
+            .map(|f| {
+                let setting = if key == "smart" {
+                    FanSetting {
+                        mode: Mode::Smart,
+                        ..FanSetting::default()
+                    }
+                } else if curve.is_empty() {
+                    FanSetting::default()
+                } else {
+                    FanSetting {
+                        mode: Mode::Curve,
+                        curve: curve.clone(),
+                        ..FanSetting::default()
+                    }
+                };
+                (f.id.clone(), setting)
+            })
+            .collect(),
+    )
+}
+
+/// Everything the player chose.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub fans: HashMap<String, FanSetting>,
+    pub lights: HashMap<String, Light>,
+    /// The player's own fan profiles: a name and the choice for each fan.
+    pub profiles: HashMap<String, HashMap<String, FanSetting>>,
+    /// The profile applied last (its name or a built-in's key), shown as chosen until a fan is changed by hand.
+    pub profile: Option<String>,
+    /// What the benchmark learned about this PC's cooling (the Smart mode needs it).
+    pub calibration: Option<Calibration>,
+    /// What Nordath Control believes of the graphics card's cooling, corrected as it runs (it starts from a guess).
+    pub gpu_model: Option<Calibration>,
+    /// Warnings (a Windows notification) are on unless the player turned them off.
+    pub alerts_off: bool,
+    /// Nordath Control starts with Windows.
+    pub autostart: bool,
+    /// Lights and, with them, a fan profile, kept under a name.
+    pub scenes: HashMap<String, Scene>,
+    /// Lights that take their colour from a temperature (and whether they do now).
+    pub follow: Option<Follow>,
+    pub follow_on: bool,
+    /// Fan profiles that are applied while a program runs.
+    pub rules: Vec<Rule>,
+    /// Fans the player does not want to hear about (an empty header reads 0 RPM, and so does a fan that is out of the PC).
+    pub ignored_fans: Vec<String>,
+}
+
+impl Settings {
+    pub fn to_json(&self) -> Value {
+        let fans: serde_json::Map<String, Value> = self.fans.iter().map(|(id, s)| (id.clone(), s.to_json())).collect();
+        let lights: serde_json::Map<String, Value> = self.lights.iter().map(|(id, l)| (id.clone(), light_to_json(l))).collect();
+        let profiles: serde_json::Map<String, Value> = self
+            .profiles
+            .iter()
+            .map(|(name, fans)| {
+                (
+                    name.clone(),
+                    Value::Object(fans.iter().map(|(id, s)| (id.clone(), s.to_json())).collect()),
+                )
+            })
+            .collect();
+        json!({"fans": fans, "lights": lights, "profiles": profiles, "profile": self.profile,
+               "calibration": self.calibration.as_ref().map(Calibration::to_json),
+               "gpuModel": self.gpu_model.as_ref().map(Calibration::to_json),
+               "alertsOff": self.alerts_off, "autostart": self.autostart,
+               "scenes": self.scenes.iter().map(|(n, s)| (n.clone(), json!({
+                   "lights": s.lights.iter().map(|(id, l)| (id.clone(), light_to_json(l))).collect::<serde_json::Map<String, Value>>(),
+                   "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
+               "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on,
+               "rules": self.rules.iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
+               "ignoredFans": self.ignored_fans})
+    }
+
+    /// Reads what `to_json` wrote; whatever does not make sense is left out, so an edited or old file never stops the program.
+    pub fn from_json(v: &Value) -> Settings {
+        let mut out = Settings::default();
+        if let Some(fans) = v.get("fans").and_then(Value::as_object) {
+            for (id, f) in fans {
+                out.fans.insert(id.clone(), FanSetting::from_json(f));
+            }
+        }
+        if let Some(profiles) = v.get("profiles").and_then(Value::as_object) {
+            for (name, fans) in profiles {
+                if let Some(fans) = fans.as_object() {
+                    out.profiles.insert(
+                        name.clone(),
+                        fans.iter().map(|(id, f)| (id.clone(), FanSetting::from_json(f))).collect(),
+                    );
+                }
+            }
+        }
+        out.profile = v.get("profile").and_then(Value::as_str).map(str::to_string);
+        out.calibration = v.get("calibration").and_then(Calibration::from_json);
+        out.gpu_model = v.get("gpuModel").and_then(Calibration::from_json);
+        out.alerts_off = v.get("alertsOff").and_then(Value::as_bool).unwrap_or(false);
+        out.autostart = v.get("autostart").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(lights) = v.get("lights").and_then(Value::as_object) {
+            for (id, l) in lights {
+                if let Some(light) = light_from_json(l) {
+                    out.lights.insert(id.clone(), light);
+                }
+            }
+        }
+        if let Some(scenes) = v.get("scenes").and_then(Value::as_object) {
+            for (name, s) in scenes {
+                let mut scene = Scene {
+                    profile: s.get("profile").and_then(Value::as_str).map(str::to_string),
+                    ..Scene::default()
+                };
+                for (id, l) in s.get("lights").and_then(Value::as_object).into_iter().flatten() {
+                    if let Some(light) = light_from_json(l) {
+                        scene.lights.push((id.clone(), light));
+                    }
+                }
+                scene.lights.sort_by(|a, b| a.0.cmp(&b.0));
+                out.scenes.insert(name.clone(), scene);
+            }
+        }
+        out.ignored_fans = v
+            .get("ignoredFans")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect();
+        out.follow = v.get("follow").and_then(Follow::from_json);
+        out.follow_on = out.follow.is_some() && v.get("followOn").and_then(Value::as_bool).unwrap_or(false);
+        for r in v.get("rules").and_then(Value::as_array).into_iter().flatten() {
+            let process = r.get("process").and_then(Value::as_str).and_then(automation::clean_process);
+            let profile = r.get("profile").and_then(Value::as_str);
+            if let (Some(process), Some(profile)) = (process, profile) {
+                out.rules.push(Rule {
+                    process,
+                    profile: profile.to_string(),
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Where the choices are kept: `%APPDATA%\NordathControl\settings.json`, or `~/.config/nordath-control/settings.json` elsewhere. The folder the program
+/// had while it was called Helm (the choices, the history, the assistants' key) is moved to the new name the first time.
+pub fn store_path() -> Option<PathBuf> {
+    let dir = if let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        let dir = base.join("NordathControl");
+        let old = base.join("Helm");
+        if !dir.exists() && old.join("settings.json").exists() {
+            let _ = std::fs::rename(&old, &dir);
+        }
+        dir
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(|d| PathBuf::from(d).join("nordath-control"))
+            .or_else(|| std::env::var_os("HOME").map(|d| PathBuf::from(d).join(".config").join("nordath-control")))?
+    };
+    Some(dir.join("settings.json"))
+}
+
+/// What the hardware looked like at the last read.
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub sensors: Vec<Sensor>,
+    pub fans: Vec<Fan>,
+    pub lights: Vec<LightZone>,
+    /// What was seen but cannot be driven (see `Hardware::notes`).
+    pub notes: Vec<String>,
+    /// The driver the motherboard's chip needs (see `Hardware::driver`).
+    pub driver: Option<crate::hardware::driver::Driver>,
+    /// False until the first read is done.
+    pub loaded: bool,
+    /// What went wrong the last time a fan or a light was driven.
+    pub error: Option<String>,
+    pub smart: SmartInfo,
+    /// What is known of the parts besides the readings (Task Manager's lists).
+    pub facts: Vec<crate::hardware::Fact>,
+    /// Fans that do not turn as they should.
+    pub health: HashMap<String, Health>,
+}
+
+/// What the page shows of the Smart mode.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SmartInfo {
+    /// The benchmark was run and its model is kept (when it was made).
+    pub made: Option<String>,
+    /// The benchmark is running: how far, and what it is doing.
+    pub running: Option<RunInfo>,
+    /// Why the benchmark could not be run or ended badly.
+    pub error: Option<String>,
+    /// Why it cannot be run now, if so.
+    pub blocked: Option<String>,
+    /// The speed the algorithm asks of the cooling fans now.
+    pub percent: Option<u8>,
+    /// The speed asked of the graphics card's fans on Smart, or None while they are left to the card.
+    pub gpu_percent: Option<u8>,
+    /// Degrees the model is off by, as learned while it runs.
+    pub trim: f32,
+    pub target: f32,
+}
+
+/// The benchmark as the page shows it while it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunInfo {
+    pub percent: u8,
+    pub text: String,
+    pub elapsed: f32,
+    pub step: u8,
+    pub step_percent: u8,
+    /// The speed asked of the case and cooler fans, and whether the processor is being loaded.
+    pub fans: Option<u8>,
+    pub load: bool,
+}
+
+/// The processor loaded on purpose, for the benchmark: one busy thread per core until it is dropped.
+struct LoadGen(Arc<AtomicBool>);
+
+impl LoadGen {
+    fn start() -> LoadGen {
+        let stop = Arc::new(AtomicBool::new(false));
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        for _ in 0..cores {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut x = 1.0f64;
+                while !stop.load(Ordering::Relaxed) {
+                    for _ in 0..20_000 {
+                        x = std::hint::black_box((x * 1.000_000_1).sin().abs() + 1.0);
+                    }
+                }
+            });
+        }
+        LoadGen(stop)
+    }
+}
+
+impl Drop for LoadGen {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct SmartState {
+    gpu: GpuCooling,
+    run: Option<Run>,
+    load: Option<LoadGen>,
+    controller: Option<Controller>,
+    last: Option<Instant>,
+    error: Option<String>,
+    order: Option<smart::Order>,
+}
+
+/// Today's date, `2026-12-19`, without a calendar library.
+fn today() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn sensor_value(sensors: &[Sensor], id: &str) -> Option<f32> {
+    sensors.iter().find(|s| s.id == id).map(|s| s.value)
+}
+
+#[derive(Default)]
+struct Shared {
+    alerter: Alerter,
+    last_tooltip: String,
+    /// Fans that have been seen turning since Nordath Control started: an empty header reads 0 RPM, and that is no fault.
+    turned: std::collections::HashSet<String>,
+    /// What each fan was last asked, and since when: a fan is judged only after it has run at one speed for a while.
+    asked_since: HashMap<String, (Option<u8>, Instant)>,
+    /// Set when something that is kept changed inside a step (the thread then writes the file).
+    dirty: bool,
+    smart: SmartState,
+    /// The program rule that is applied now, and the profile that was chosen before it.
+    auto: Option<(String, Option<String>)>,
+    /// The averages of the main readings, a minute each, kept in `history.json`.
+    minutes: History,
+    last_minutes_saved: Option<Instant>,
+    /// The screens whose brightness can be set, read every half minute (it is slow).
+    monitors: Vec<crate::hardware::Monitor>,
+    monitors_at: Option<Instant>,
+    snapshot: Snapshot,
+    settings: Settings,
+    history: HashMap<String, VecDeque<f32>>,
+    /// Fans that run at full speed for a few seconds so that the player can tell which one they are (never saved).
+    locating: HashMap<String, Instant>,
+    /// Checks that a fan turns at a speed: running, then the answer.
+    tests: HashMap<String, TestState>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TestState {
+    Running {
+        percent: u8,
+        until: Instant,
+    },
+    Done {
+        percent: u8,
+        rpm: Option<u32>,
+        reported: Option<u8>,
+        ok: bool,
+    },
+}
+
+/// How long a fan runs at the asked speed before it is read.
+const TEST_FOR: Duration = Duration::from_secs(8);
+
+/// Whether a fan can be said to turn at `percent`: its tachometer reads a speed, or, for a card that has none, it reports about the speed asked.
+fn test_passes(fan: &Fan, percent: u8) -> bool {
+    match fan.rpm {
+        Some(rpm) => rpm > 0,
+        None => fan.percent.is_some_and(|p| p.abs_diff(percent) <= 8),
+    }
+}
+
+/// How long a fan runs at full speed when the player asks to find it.
+const LOCATE_FOR: Duration = Duration::from_secs(5);
+
+/// What was last asked of the hardware, so that it is only asked again when the choice changes.
+#[derive(Default)]
+struct Applied {
+    fans: HashMap<String, Option<u8>>,
+    lights: HashMap<String, Light>,
+}
+
+/// Why the benchmark cannot run, or None when it can.
+fn smart_blocked(sensors: &[Sensor], fans: &[Fan]) -> Option<String> {
+    if sensor_value(sensors, "cpu-temp").is_none() || sensor_value(sensors, "cpu-power").is_none() {
+        return Some("Nordath Control cannot read the processor's temperature and power yet (the PawnIO driver is needed).".into());
+    }
+    if !fans.iter().any(|f| f.controllable && f.zone != Zone::Gpu) {
+        return Some("Nordath Control cannot drive any case or cooler fan yet.".into());
+    }
+    None
+}
+
+/// Gives every fan the choices of a profile (built in, or the player's).
+fn apply_profile_to(s: &mut Shared, name: &str) -> Result<(), String> {
+    if name == "smart" && s.settings.calibration.is_none() {
+        return Err("Run the benchmark first.".into());
+    }
+    let chosen = match s.settings.profiles.get(name) {
+        Some(own) => own.clone(),
+        None => builtin_profile(name, &s.snapshot.fans).ok_or("No such profile.")?,
+    };
+    let fans: Vec<String> = s.snapshot.fans.iter().filter(|f| f.controllable).map(|f| f.id.clone()).collect();
+    for id in fans {
+        let setting = chosen.get(&id).cloned().unwrap_or_default();
+        s.settings.fans.insert(id, setting);
+    }
+    s.settings.profile = Some(name.to_string());
+    Ok(())
+}
+
+/// One round: read the hardware, then make it match the choices. The hub's thread calls this over and over; the tests call it once.
+fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
+    let (sensors, fans, lights, notes, driver) = (hw.sensors(), hw.fans(), hw.lights(), hw.notes(), hw.driver());
+    let screens = shared
+        .lock()
+        .unwrap()
+        .monitors_at
+        .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+        .then(|| hw.monitors());
+    let facts = hw.facts();
+    let running = if shared.lock().unwrap().settings.rules.is_empty() {
+        Vec::new()
+    } else {
+        hw.processes()
+    };
+    let (fan_jobs, light_jobs, new_alerts, tooltip) = {
+        let mut s = shared.lock().unwrap();
+        for sensor in &sensors {
+            let h = s.history.entry(sensor.id.clone()).or_default();
+            h.push_back(sensor.value);
+            while h.len() > HISTORY {
+                h.pop_front();
+            }
+        }
+        if let Some(screens) = screens {
+            s.monitors = screens;
+            s.monitors_at = Some(Instant::now());
+        }
+        let kept: Vec<(String, f32)> = sensors
+            .iter()
+            .filter(|x| history::tracked(&x.id))
+            .map(|x| (x.id.clone(), x.value))
+            .chain(fans.iter().filter_map(|f| f.rpm.map(|r| (format!("fan:{}", f.id), r as f32))))
+            .collect();
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        s.minutes.record(epoch, &kept);
+        // the program rules: a profile while a listed program runs, and the player's own choice back when it ends
+        let wanted = automation::pick(&s.settings.rules, &running).cloned();
+        match (&s.auto, wanted) {
+            (None, Some(rule)) => {
+                let before = s.settings.profile.clone();
+                if apply_profile_to(&mut s, &rule.profile).is_ok() {
+                    s.auto = Some((rule.profile.clone(), before));
+                    s.dirty = true;
+                }
+            }
+            (Some((applied_profile, before)), Some(rule)) if *applied_profile != rule.profile => {
+                let before = before.clone();
+                if apply_profile_to(&mut s, &rule.profile).is_ok() {
+                    s.auto = Some((rule.profile.clone(), before));
+                    s.dirty = true;
+                }
+            }
+            (Some((applied_profile, before)), None) => {
+                let (applied_profile, before) = (applied_profile.clone(), before.clone());
+                // the player's own choice made since is left alone
+                if s.settings.profile.as_deref() == Some(applied_profile.as_str()) {
+                    if let Some(back) = before {
+                        let _ = apply_profile_to(&mut s, &back);
+                    }
+                }
+                s.auto = None;
+                s.dirty = true;
+            }
+            _ => {}
+        }
+        let now = Instant::now();
+        let dt = s.smart.last.map_or(1.5, |t| now.duration_since(t).as_secs_f32());
+        s.smart.last = Some(now);
+        let (cpu_temp, cpu_power) = (sensor_value(&sensors, "cpu-temp"), sensor_value(&sensors, "cpu-power"));
+        // the benchmark, one reading further
+        let mut bench: Option<smart::Order> = None;
+        if s.smart.run.is_some() {
+            let readings = (cpu_temp, cpu_power);
+            let outcome = match readings {
+                (Some(t), Some(w)) => {
+                    let rpms: Vec<(String, Option<u32>)> = fans
+                        .iter()
+                        .filter(|f| f.controllable && f.zone != Zone::Gpu)
+                        .map(|f| (f.id.clone(), f.rpm))
+                        .collect();
+                    s.smart.run.as_mut().map(|r| r.tick(dt, t, w, &rpms))
+                }
+                _ => Some(smart::Outcome::Done(Err(
+                    "The processor's temperature or power could not be read.".into()
+                ))),
+            };
+            match outcome {
+                Some(smart::Outcome::Running(order)) => {
+                    bench = Some(order.clone());
+                    s.smart.order = Some(order);
+                }
+                Some(smart::Outcome::Done(result)) => {
+                    s.smart.run = None;
+                    s.smart.order = None;
+                    match result {
+                        Ok(cal) => {
+                            s.settings.calibration = Some(cal);
+                            s.smart.error = None;
+                            s.dirty = true;
+                        }
+                        Err(why) => s.smart.error = Some(why),
+                    }
+                    s.smart.controller = None;
+                }
+                None => {}
+            }
+        }
+        // the load follows the benchmark's order, and goes with it
+        match (bench.as_ref().is_some_and(|o| o.load), s.smart.load.is_some()) {
+            (true, false) => s.smart.load = Some(LoadGen::start()),
+            (false, true) => s.smart.load = None,
+            _ => {}
+        }
+        // the algorithm: one decision for the cooling fans that are on Smart
+        let uses_smart = fans.iter().any(|f| {
+            f.controllable
+                && f.zone != Zone::Gpu
+                && effective(&s.settings.fans, &fans, &sensors, &f.id).is_some_and(|st| st.mode == Mode::Smart)
+        });
+        let mut smart_percent: Option<f32> = None;
+        if bench.is_none() && uses_smart {
+            if let (Some(cal), Some(t), Some(w)) = (s.settings.calibration.clone(), cpu_temp, cpu_power) {
+                let c = s
+                    .smart
+                    .controller
+                    .get_or_insert_with(|| Controller::new(cal.needed_percent(w, smart::TARGET, 0.0).max(40.0)));
+                smart_percent = Some(c.step(&cal, t, w, dt));
+            }
+        } else {
+            s.smart.controller = None;
+        }
+        // the graphics card's fans on Smart
+        let gpu_smart = fans.iter().any(|f| {
+            f.controllable
+                && f.zone == Zone::Gpu
+                && effective(&s.settings.fans, &fans, &sensors, &f.id).is_some_and(|st| st.mode == Mode::Smart)
+        });
+        let mut gpu_percent: Option<f32> = None;
+        if gpu_smart {
+            if let (Some(t), Some(w)) = (sensor_value(&sensors, "gpu0-temp"), sensor_value(&sensors, "gpu0-power")) {
+                let mut model = s.settings.gpu_model.take().unwrap_or_else(Calibration::gpu_prior);
+                let (p, learned) = s.smart.gpu.step(&mut model, t, w, dt);
+                s.settings.gpu_model = Some(model);
+                s.dirty |= learned;
+                gpu_percent = p;
+            }
+        } else {
+            s.smart.gpu = GpuCooling::default();
+        }
+        s.locating.retain(|_, until| *until > now);
+        // a test that is over: read the fan, which has been at the asked speed all along, and keep the answer
+        let over: Vec<String> = s
+            .tests
+            .iter()
+            .filter(|(_, t)| matches!(t, TestState::Running { until, .. } if *until <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in over {
+            if let (Some(TestState::Running { percent, .. }), Some(fan)) = (s.tests.get(&id).cloned(), fans.iter().find(|f| f.id == id)) {
+                let done = TestState::Done {
+                    percent,
+                    rpm: fan.rpm,
+                    reported: fan.percent,
+                    ok: test_passes(fan, percent),
+                };
+                s.tests.insert(id, done);
+            }
+        }
+        let mut fan_jobs = Vec::new();
+        let mut asked: Vec<(String, Option<u8>)> = Vec::new();
+        for fan in fans.iter().filter(|f| f.controllable) {
+            // a fan the player has not set is left to its device; one being found runs at full speed, one being tested at the speed asked
+            let testing = match s.tests.get(&fan.id) {
+                Some(TestState::Running { percent, .. }) => Some(*percent),
+                _ => None,
+            };
+            let wanted = if s.locating.contains_key(&fan.id) {
+                Some(100)
+            } else if let Some(p) = testing {
+                Some(p.clamp(fan.floor, 100))
+            } else if let Some(order) = bench.as_ref().filter(|_| fan.zone != Zone::Gpu) {
+                // the benchmark sets the speeds of the case and cooler fans, the pump steady
+                Some(if fan.pump { smart::pump_speed() } else { order.fans }.clamp(fan.floor, 100))
+            } else {
+                effective(&s.settings.fans, &fans, &sensors, &fan.id).and_then(|setting| {
+                    if setting.mode == Mode::Smart && fan.zone == Zone::Gpu {
+                        gpu_percent.map(|p| smart::quantize(p, fan.floor))
+                    } else if setting.mode == Mode::Smart {
+                        smart_percent.map(|p| {
+                            let q = smart::quantize(p, fan.floor);
+                            if fan.pump {
+                                q.max(smart::PUMP_MIN)
+                            } else {
+                                q
+                            }
+                        })
+                    } else {
+                        target(&setting, fan, &sensors)
+                    }
+                })
+            };
+            asked.push((fan.id.clone(), wanted));
+            let had = applied.fans.get(&fan.id).copied().flatten();
+            let changed = match (had, wanted) {
+                (None, None) => false,
+                (Some(a), Some(t)) => a != t && (a.abs_diff(t) >= 2 || t == 100 || t <= fan.floor),
+                _ => true,
+            };
+            if changed {
+                fan_jobs.push((fan.id.clone(), wanted));
+            }
+        }
+        let mut light_jobs = Vec::new();
+        let follow = s
+            .settings
+            .follow
+            .as_ref()
+            .filter(|_| s.settings.follow_on)
+            .and_then(|f| sensor_value(&sensors, &f.sensor).map(|v| f.color(v)));
+        for zone in &lights {
+            let mut want = s.settings.lights.get(&zone.id).copied();
+            if let Some(color) = follow {
+                let brightness = want.map_or(100, |l| l.brightness.max(30));
+                want = Some(Light {
+                    effect: Effect::Static,
+                    color,
+                    brightness,
+                    ..want.unwrap_or_default()
+                });
+            }
+            if let Some(want) = want {
+                if applied.lights.get(&zone.id) != Some(&want) {
+                    light_jobs.push((zone.id.clone(), want));
+                }
+            }
+        }
+        // a fan that has run at one speed for a while should read about what it read in the benchmark at that speed
+        for (id, wanted) in &asked {
+            let entry = s.asked_since.entry(id.clone()).or_insert((*wanted, now));
+            if entry.0 != *wanted {
+                *entry = (*wanted, now);
+            }
+        }
+        let mut health: HashMap<String, Health> = HashMap::new();
+        for fan in fans.iter().filter(|f| f.rpm.is_some_and(|r| r > 0)) {
+            s.turned.insert(fan.id.clone());
+        }
+        for fan in fans.iter().filter(|f| f.controllable) {
+            let (Some((Some(p), since)), Some(rpm)) = (s.asked_since.get(&fan.id).copied(), fan.rpm) else {
+                continue;
+            };
+            if p < 25 || now.duration_since(since) < Duration::from_secs(25) {
+                continue;
+            }
+            if rpm == 0 {
+                // a header with nothing plugged in reads 0 too: only a fan that has been seen turning (now, or in the last days) can have stalled
+                let known = s.turned.contains(&fan.id) || s.minutes.series(&format!("fan:{}", fan.id), 4320).iter().any(|(_, v)| *v > 0.0);
+                if known {
+                    health.insert(fan.id.clone(), Health::Stalled);
+                }
+            } else if !fan.pump && fan.zone != Zone::Gpu {
+                let expected = s.settings.calibration.as_ref().and_then(|c| c.expected_rpm(&fan.id, p));
+                if expected.is_some_and(|e| e > 200.0 && (rpm as f32) < e * 0.5) {
+                    health.insert(fan.id.clone(), Health::Weak);
+                }
+            }
+        }
+        // a fan the player does not want to hear about is not judged
+        let ignored = s.settings.ignored_fans.clone();
+        health.retain(|id, _| !ignored.contains(id));
+        let new_alerts = if s.settings.alerts_off {
+            Vec::new()
+        } else {
+            s.alerter.update(now, &sensors, &fans, &health)
+        };
+        let tooltip = alerts::tooltip(&sensors);
+        let tooltip = (tooltip != s.last_tooltip).then(|| {
+            s.last_tooltip = tooltip.clone();
+            tooltip
+        });
+        s.snapshot.health = health;
+        s.snapshot.smart = SmartInfo {
+            gpu_percent: gpu_percent.map(|p| p.round() as u8),
+            made: s.settings.calibration.as_ref().map(|c| c.made.clone()),
+            running: s.smart.run.as_ref().map(|r| {
+                let p = r.progress();
+                RunInfo {
+                    percent: p.percent,
+                    text: p.text,
+                    elapsed: p.elapsed,
+                    step: p.step,
+                    step_percent: p.step_percent,
+                    fans: s.smart.order.as_ref().map(|o| o.fans),
+                    load: s.smart.order.as_ref().is_some_and(|o| o.load),
+                }
+            }),
+            error: s.smart.error.clone(),
+            blocked: smart_blocked(&sensors, &fans),
+            percent: smart_percent.map(|p| p.round() as u8),
+            trim: s.smart.controller.as_ref().map_or(0.0, |c| c.trim),
+            target: smart::TARGET,
+        };
+        s.snapshot.sensors = sensors;
+        s.snapshot.fans = fans;
+        s.snapshot.lights = lights;
+        s.snapshot.notes = notes;
+        s.snapshot.facts = facts;
+        s.snapshot.driver = driver;
+        s.snapshot.loaded = true;
+        (fan_jobs, light_jobs, new_alerts, tooltip)
+    };
+    if let Some(text) = tooltip {
+        crate::winapi::set_tooltip(&text);
+    }
+    for a in new_alerts {
+        crate::winapi::log(&format!("{}: {}", a.title, a.text));
+        crate::winapi::notify(&a.title, &a.text);
+    }
+    let mut error = None;
+    for (id, wanted) in fan_jobs {
+        // remembered even when it failed: a card that refuses is not asked again every second
+        applied.fans.insert(id.clone(), wanted);
+        if let Err(e) = hw.set_fan(&id, wanted) {
+            error = Some(e);
+        }
+    }
+    for (id, light) in light_jobs {
+        applied.lights.insert(id.clone(), light);
+        if let Err(e) = hw.set_light(&id, light) {
+            error = Some(e);
+        }
+    }
+    if error.is_some() {
+        shared.lock().unwrap().snapshot.error = error;
+    }
+}
+
+pub struct Hub {
+    shared: Arc<Mutex<Shared>>,
+    hw: Arc<dyn Hardware>,
+    /// Set when the player changed something: the thread reads again at once instead of at its next turn.
+    wake: Arc<AtomicBool>,
+    /// Set when the choices are to be written to the file.
+    unsaved: Arc<AtomicBool>,
+}
+
+impl Hub {
+    /// Starts the thread. `store` is the file the choices are kept in (None: they are not kept, as with `--demo`).
+    pub fn start(hw: Arc<dyn Hardware>, store: Option<PathBuf>) -> Hub {
+        let settings = store
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
+            .map(|v| Settings::from_json(&v))
+            .unwrap_or_default();
+        let history_path = store.as_ref().and_then(|p| p.parent()).map(|d| d.join("history.json"));
+        let minutes = history_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| History::from_json(&v))
+            .unwrap_or_default();
+        let shared = Arc::new(Mutex::new(Shared {
+            settings,
+            minutes,
+            ..Shared::default()
+        }));
+        let (wake, unsaved) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let hub = Hub {
+            shared: shared.clone(),
+            hw: hw.clone(),
+            wake: wake.clone(),
+            unsaved: unsaved.clone(),
+        };
+        std::thread::spawn(move || {
+            let mut applied = Applied::default();
+            loop {
+                step(hw.as_ref(), &shared, &mut applied);
+                let dirty = std::mem::take(&mut shared.lock().unwrap().dirty);
+                if unsaved.swap(false, Ordering::Relaxed) || dirty {
+                    if let Some(path) = &store {
+                        let json = shared.lock().unwrap().settings.to_json();
+                        if let Some(dir) = path.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let _ = std::fs::write(path, serde_json::to_string_pretty(&json).unwrap_or_default());
+                    }
+                }
+                // the minutes are written every few minutes (a crash loses a few, no more)
+                if let Some(path) = &history_path {
+                    let mut s = shared.lock().unwrap();
+                    if s.last_minutes_saved.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) && !s.minutes.is_empty() {
+                        s.last_minutes_saved = Some(Instant::now());
+                        let json = s.minutes.to_json().to_string();
+                        drop(s);
+                        let _ = std::fs::write(path, json);
+                    }
+                }
+                let started = Instant::now();
+                while started.elapsed() < TICK && !wake.swap(false, Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            }
+        });
+        hub
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.shared.lock().unwrap().snapshot.clone()
+    }
+
+    pub fn history(&self, sensor: &str) -> Vec<f32> {
+        self.shared
+            .lock()
+            .unwrap()
+            .history
+            .get(sensor)
+            .map(|h| h.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Runs a fan at full speed for a few seconds, then back to the player's choice.
+    pub fn locate_fan(&self, id: &str) {
+        self.shared
+            .lock()
+            .unwrap()
+            .locating
+            .insert(id.to_string(), Instant::now() + LOCATE_FOR);
+        self.wake.store(true, Ordering::Relaxed);
+    }
+
+    /// Runs a fan at `percent` for a few seconds and reads it: [`Hub::fan_test`] then says whether it turned.
+    pub fn test_fan(&self, id: &str, percent: u8) {
+        self.shared.lock().unwrap().tests.insert(
+            id.to_string(),
+            TestState::Running {
+                percent: percent.min(100),
+                until: Instant::now() + TEST_FOR,
+            },
+        );
+        self.wake.store(true, Ordering::Relaxed);
+    }
+
+    pub fn fan_test(&self, id: &str) -> Option<TestState> {
+        self.shared.lock().unwrap().tests.get(id).cloned()
+    }
+
+    pub fn fan_setting(&self, id: &str) -> FanSetting {
+        self.shared.lock().unwrap().settings.fans.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_fan_setting(&self, id: &str, mut setting: FanSetting) {
+        let mut s = self.shared.lock().unwrap();
+        // a fan cannot follow itself, nor a fan that follows another
+        if let Some(leader) = setting.follow.clone() {
+            let leader_follows = s.settings.fans.get(&leader).is_some_and(|l| l.follow.is_some());
+            if leader == id || leader_follows {
+                setting.follow = None;
+            }
+        }
+        if s.settings.fans.get(id) != Some(&setting) {
+            s.settings.fans.insert(id.to_string(), setting);
+            s.settings.profile = None;
+            // a fan that now follows another can no longer be a leader: those that followed it are let go
+            let follows = s.settings.fans.get(id).is_some_and(|f| f.follow.is_some());
+            if follows {
+                for other in s.settings.fans.values_mut() {
+                    if other.follow.as_deref() == Some(id) {
+                        other.follow = None;
+                    }
+                }
+            }
+            self.changed();
+        }
+    }
+
+    /// The names of the profiles: those that come with Nordath Control, then the player's.
+    pub fn profile_names(&self) -> (Vec<String>, Option<String>) {
+        let s = self.shared.lock().unwrap();
+        let mut own: Vec<String> = s.settings.profiles.keys().cloned().collect();
+        own.sort();
+        (own, s.settings.profile.clone())
+    }
+
+    /// Gives every fan the choices of a profile (built in, or the player's).
+    pub fn apply_profile(&self, name: &str) -> Result<(), String> {
+        let mut s = self.shared.lock().unwrap();
+        apply_profile_to(&mut s, name)?;
+        // the player chose: a program rule that was on does not undo it
+        s.auto = None;
+        drop(s);
+        self.changed();
+        Ok(())
+    }
+
+    /// Keeps what every fan is set to as a profile of the player's own.
+    pub fn save_profile(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.len() > 40
+            || PROFILES
+                .iter()
+                .any(|(k, n)| k.eq_ignore_ascii_case(name) || n.eq_ignore_ascii_case(name))
+        {
+            return Err("Choose another name.".into());
+        }
+        let mut s = self.shared.lock().unwrap();
+        let ids: Vec<String> = s.snapshot.fans.iter().filter(|f| f.controllable).map(|f| f.id.clone()).collect();
+        let mine: HashMap<String, FanSetting> = ids
+            .into_iter()
+            .map(|id| {
+                let setting = s.settings.fans.get(&id).cloned().unwrap_or_default();
+                (id, setting)
+            })
+            .collect();
+        s.settings.profiles.insert(name.to_string(), mine);
+        s.settings.profile = Some(name.to_string());
+        drop(s);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn delete_profile(&self, name: &str) {
+        let mut s = self.shared.lock().unwrap();
+        if s.settings.profiles.remove(name).is_some() {
+            if s.settings.profile.as_deref() == Some(name) {
+                s.settings.profile = None;
+            }
+            drop(s);
+            self.changed();
+        }
+    }
+
+    /// `(starts with Windows, warnings on)`.
+    pub fn options(&self) -> (bool, bool) {
+        let s = self.shared.lock().unwrap();
+        (s.settings.autostart, !s.settings.alerts_off)
+    }
+
+    pub fn set_options(&self, autostart: Option<bool>, alerts: Option<bool>) -> Result<(), String> {
+        if let Some(on) = autostart {
+            crate::winapi::set_autostart(on)?;
+            self.shared.lock().unwrap().settings.autostart = on;
+        }
+        if let Some(on) = alerts {
+            self.shared.lock().unwrap().settings.alerts_off = !on;
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Writes the startup task again (it follows the program when it was moved or updated), when the player wants Nordath Control to start with Windows.
+    pub fn refresh_autostart(&self) {
+        if self.options().0 {
+            let _ = crate::winapi::set_autostart(true);
+        }
+    }
+
+    /// Starts the benchmark that teaches Nordath Control this PC's cooling. It takes a few minutes and loads the processor.
+    pub fn start_benchmark(&self) -> Result<(), String> {
+        let mut s = self.shared.lock().unwrap();
+        if s.smart.run.is_some() {
+            return Err("The benchmark is already running.".into());
+        }
+        if let Some(why) = smart_blocked(&s.snapshot.sensors, &s.snapshot.fans) {
+            return Err(why);
+        }
+        s.smart.run = Some(Run::new(today()));
+        s.smart.error = None;
+        s.smart.controller = None;
+        drop(s);
+        self.wake.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stops the benchmark: the load ends and the fans go back to the choices.
+    pub fn cancel_benchmark(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.smart.run = None;
+        s.smart.load = None;
+        s.smart.order = None;
+        drop(s);
+        self.wake.store(true, Ordering::Relaxed);
+    }
+
+    /// Forgets what the benchmark learned (the Smart mode then hands the fans back to their devices until it is run again).
+    pub fn forget_calibration(&self) {
+        let mut s = self.shared.lock().unwrap();
+        s.settings.calibration = None;
+        s.smart.controller = None;
+        drop(s);
+        self.changed();
+    }
+
+    /// What a light is set to: the player's choice, else what the device said.
+    pub fn light(&self, zone: &LightZone) -> Light {
+        self.shared
+            .lock()
+            .unwrap()
+            .settings
+            .lights
+            .get(&zone.id)
+            .copied()
+            .unwrap_or(zone.light)
+    }
+
+    pub fn set_light(&self, id: &str, light: Light) {
+        let mut s = self.shared.lock().unwrap();
+        if s.settings.lights.get(id) != Some(&light) {
+            s.settings.lights.insert(id.to_string(), light);
+            self.changed();
+        }
+    }
+
+    pub fn ignored_fans(&self) -> Vec<String> {
+        self.shared.lock().unwrap().settings.ignored_fans.clone()
+    }
+
+    /// Stops (or starts again) the warnings about a fan, and the mark on it.
+    pub fn ignore_fan(&self, id: &str, ignore: bool) {
+        let mut s = self.shared.lock().unwrap();
+        let there = s.settings.ignored_fans.iter().any(|f| f == id);
+        if ignore && !there {
+            s.settings.ignored_fans.push(id.to_string());
+        } else if !ignore && there {
+            s.settings.ignored_fans.retain(|f| f != id);
+        } else {
+            return;
+        }
+        drop(s);
+        self.changed();
+    }
+
+    pub fn monitors(&self) -> Vec<crate::hardware::Monitor> {
+        self.shared.lock().unwrap().monitors.clone()
+    }
+
+    pub fn set_monitor(&self, id: &str, percent: u8) -> Result<(), String> {
+        if !self.shared.lock().unwrap().monitors.iter().any(|m| m.id == id) {
+            return Err("No such screen.".into());
+        }
+        self.hw.set_monitor(id, percent)?;
+        if let Some(m) = self.shared.lock().unwrap().monitors.iter_mut().find(|m| m.id == id) {
+            m.percent = percent;
+        }
+        Ok(())
+    }
+
+    /// One light for every light (the same colour on the whole PC).
+    pub fn set_all_lights(&self, light: Light) {
+        let mut s = self.shared.lock().unwrap();
+        let ids: Vec<String> = s.snapshot.lights.iter().map(|z| z.id.clone()).collect();
+        for id in ids {
+            // a light that cannot do the effect keeps its own (the hardware refuses what it cannot do)
+            s.settings.lights.insert(id, light);
+        }
+        drop(s);
+        self.changed();
+    }
+
+    /// Keeps every light, and the fan profile that is chosen, under a name.
+    pub fn save_scene(&self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 40 {
+            return Err("Choose a name of 1 to 40 characters.".into());
+        }
+        let mut s = self.shared.lock().unwrap();
+        let mut lights: Vec<(String, Light)> = s
+            .snapshot
+            .lights
+            .iter()
+            .map(|z| (z.id.clone(), s.settings.lights.get(&z.id).copied().unwrap_or(z.light)))
+            .collect();
+        lights.sort_by(|a, b| a.0.cmp(&b.0));
+        let profile = s.settings.profile.clone();
+        s.settings.scenes.insert(name.to_string(), Scene { lights, profile });
+        drop(s);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn apply_scene(&self, name: &str) -> Result<(), String> {
+        let mut s = self.shared.lock().unwrap();
+        let scene = s.settings.scenes.get(name).cloned().ok_or("No such scene.")?;
+        for (id, light) in scene.lights {
+            s.settings.lights.insert(id, light);
+        }
+        // a scene is a choice of the player: lights that followed a temperature stop
+        s.settings.follow_on = false;
+        if let Some(profile) = scene.profile {
+            // a profile that is gone, or Smart without its benchmark, does not stop the lights
+            let _ = apply_profile_to(&mut s, &profile);
+            s.auto = None;
+        }
+        drop(s);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn delete_scene(&self, name: &str) {
+        if self.shared.lock().unwrap().settings.scenes.remove(name).is_some() {
+            self.changed();
+        }
+    }
+
+    pub fn scenes(&self) -> Vec<(String, Option<String>)> {
+        let s = self.shared.lock().unwrap();
+        let mut v: Vec<(String, Option<String>)> = s.settings.scenes.iter().map(|(n, sc)| (n.clone(), sc.profile.clone())).collect();
+        v.sort();
+        v
+    }
+
+    pub fn follow(&self) -> (Option<Follow>, bool) {
+        let s = self.shared.lock().unwrap();
+        (s.settings.follow.clone(), s.settings.follow_on)
+    }
+
+    pub fn set_follow(&self, follow: Option<Follow>, on: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if follow.is_some() {
+            s.settings.follow = follow;
+        }
+        s.settings.follow_on = on && s.settings.follow.is_some();
+        drop(s);
+        self.changed();
+    }
+
+    pub fn rules(&self) -> Vec<Rule> {
+        self.shared.lock().unwrap().settings.rules.clone()
+    }
+
+    pub fn add_rule(&self, process: &str, profile: &str) -> Result<(), String> {
+        let process = automation::clean_process(process).ok_or("That is not a program name.")?;
+        let mut s = self.shared.lock().unwrap();
+        let known = profile == "smart" || PROFILES.iter().any(|(k, _)| *k == profile) || s.settings.profiles.contains_key(profile);
+        if !known {
+            return Err("No such profile.".into());
+        }
+        if s.settings.rules.len() >= 30 {
+            return Err("That is enough rules.".into());
+        }
+        s.settings.rules.retain(|r| r.process != process);
+        s.settings.rules.push(Rule {
+            process,
+            profile: profile.to_string(),
+        });
+        drop(s);
+        self.changed();
+        Ok(())
+    }
+
+    pub fn remove_rule(&self, process: &str) {
+        let mut s = self.shared.lock().unwrap();
+        let before = s.settings.rules.len();
+        s.settings.rules.retain(|r| r.process != process);
+        let removed = s.settings.rules.len() != before;
+        drop(s);
+        if removed {
+            self.changed();
+        }
+    }
+
+    /// The readings kept minute by minute: `(unix seconds, value)` for the last `minutes` minutes.
+    pub fn minutes(&self, id: &str, minutes: usize) -> Vec<(u64, f32)> {
+        self.shared.lock().unwrap().minutes.series(id, minutes)
+    }
+
+    pub fn minute_ids(&self) -> Vec<String> {
+        self.shared.lock().unwrap().minutes.ids()
+    }
+
+    fn changed(&self) {
+        self.unsaved.store(true, Ordering::Relaxed);
+        self.wake.store(true, Ordering::Relaxed);
+    }
+
+    /// Installs the driver the motherboard's chip needs (see `Hardware::install_driver`).
+    pub fn install_driver(&self) {
+        self.hw.install_driver();
+        self.changed();
+    }
+
+    /// Gives every fan back to its device (Nordath Control is ending).
+    pub fn restore(&self) {
+        self.hw.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hardware::Demo;
+
+    fn fan(zone: Zone, floor: u8) -> Fan {
+        Fan {
+            id: "f".into(),
+            name: "Fan".into(),
+            zone,
+            pump: false,
+            rpm: None,
+            percent: None,
+            controllable: true,
+            floor,
+        }
+    }
+
+    fn temp(id: &str, value: f32) -> Sensor {
+        Sensor {
+            id: id.into(),
+            name: "Temperature".into(),
+            group: "x".into(),
+            kind: Kind::Temp,
+            value,
+        }
+    }
+
+    #[test]
+    fn a_curve_is_a_straight_line_between_its_points() {
+        let c = default_curve();
+        assert_eq!(curve_percent(&c, 10.0), 30);
+        assert_eq!(curve_percent(&c, 40.0), 35);
+        assert_eq!(curve_percent(&c, 57.5), 50);
+        assert_eq!(curve_percent(&c, 99.0), 100);
+        assert_eq!(curve_percent(&[], 50.0), 100);
+    }
+
+    #[test]
+    fn the_target_keeps_to_the_floor_and_goes_full_when_hot() {
+        let f = fan(Zone::Gpu, 30);
+        let hot = [temp("gpu0-temp", 90.0)];
+        let cool = [temp("gpu0-temp", 20.0)];
+        let mut s = FanSetting::default();
+        assert_eq!(target(&s, &f, &cool), None, "auto leaves the fan to the device");
+        s.mode = Mode::Fixed;
+        s.fixed = 5;
+        assert_eq!(target(&s, &f, &cool), Some(30), "a fixed speed is never under the floor");
+        s.mode = Mode::Curve;
+        s.curve = vec![(30.0, 0), (80.0, 60)];
+        assert_eq!(target(&s, &f, &cool), Some(30));
+        s.curve = vec![(30.0, 10), (95.0, 10)];
+        assert_eq!(target(&s, &f, &hot), Some(100), "hot means full speed whatever the curve says");
+        assert_eq!(
+            target(&s, &f, &[]),
+            None,
+            "no temperature to follow: the fan goes back to the device"
+        );
+    }
+
+    #[test]
+    fn a_curve_follows_the_sensor_that_fits_the_fan() {
+        let sensors = [temp("cpu-temp", 50.0), temp("gpu0-temp", 60.0), temp("liquid-temp", 33.0)];
+        assert_eq!(default_source(&fan(Zone::Gpu, 0), &sensors).unwrap().id, "gpu0-temp");
+        assert_eq!(default_source(&fan(Zone::Cooler, 0), &sensors).unwrap().id, "liquid-temp");
+        assert_eq!(default_source(&fan(Zone::Case, 0), &sensors).unwrap().id, "cpu-temp");
+    }
+
+    #[test]
+    fn the_choices_survive_a_trip_through_the_file_and_a_damaged_file_is_harmless() {
+        let mut s = Settings::default();
+        s.fans.insert(
+            "gpu0-fan".into(),
+            FanSetting {
+                mode: Mode::Curve,
+                fixed: 60,
+                source: Some("gpu0-temp".into()),
+                curve: vec![(30.0, 20), (70.0, 80)],
+                follow: Some("case-rear".into()),
+            },
+        );
+        s.profiles
+            .insert("mine".into(), HashMap::from([("case-rear".to_string(), FanSetting::default())]));
+        s.profile = Some("mine".into());
+        s.lights.insert(
+            "kb".into(),
+            Light {
+                effect: Effect::Breathing,
+                color: [1, 2, 3],
+                color2: [4, 5, 6],
+                brightness: 40,
+            },
+        );
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        let broken = json!({"fans": {"a": {"mode": "warp", "curve": [[1]]}}, "lights": {"b": {"effect": "x"}}});
+        let r = Settings::from_json(&broken);
+        assert_eq!(r.fans["a"].mode, Mode::Auto);
+        assert_eq!(r.fans["a"].curve, default_curve());
+        assert!(r.lights.is_empty());
+    }
+
+    #[test]
+    fn a_found_fan_runs_at_full_speed_for_a_while_and_then_goes_back() {
+        let hw = Demo::new();
+        let shared = Mutex::new(Shared::default());
+        let mut applied = Applied::default();
+        step(&hw, &shared, &mut applied);
+        let own = hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent;
+        shared
+            .lock()
+            .unwrap()
+            .locating
+            .insert("case-rear".into(), Instant::now() + Duration::from_secs(60));
+        step(&hw, &shared, &mut applied);
+        assert_eq!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, Some(100));
+        // time is up, and nothing was saved for this fan: it goes back to its device
+        shared.lock().unwrap().locating.insert("case-rear".into(), Instant::now());
+        step(&hw, &shared, &mut applied);
+        assert_eq!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, own);
+        assert!(shared.lock().unwrap().settings.fans.is_empty());
+    }
+
+    #[test]
+    fn a_step_drives_the_fans_and_the_lights_to_the_choices_and_only_then() {
+        let hw = Demo::new();
+        let shared = Mutex::new(Shared::default());
+        let mut applied = Applied::default();
+        step(&hw, &shared, &mut applied);
+        assert!(shared.lock().unwrap().snapshot.loaded);
+        let own = hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent;
+        {
+            let mut s = shared.lock().unwrap();
+            s.settings.fans.insert(
+                "case-rear".into(),
+                FanSetting {
+                    mode: Mode::Fixed,
+                    fixed: 77,
+                    ..FanSetting::default()
+                },
+            );
+            s.settings.lights.insert(
+                "kb".into(),
+                Light {
+                    effect: Effect::Off,
+                    ..Light::default()
+                },
+            );
+        }
+        step(&hw, &shared, &mut applied);
+        assert_eq!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, Some(77));
+        assert_eq!(hw.lights().iter().find(|z| z.id == "kb").unwrap().light.effect, Effect::Off);
+        assert_ne!(own, Some(77));
+        // back to auto: the demo fan goes back to its own speed
+        shared.lock().unwrap().settings.fans.get_mut("case-rear").unwrap().mode = Mode::Auto;
+        step(&hw, &shared, &mut applied);
+        assert_eq!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, own);
+    }
+
+    #[test]
+    fn a_fan_copies_the_choice_of_the_fan_it_follows_and_keeps_its_own_floor() {
+        let hw = Demo::new();
+        let fans = hw.fans();
+        let sensors = hw.sensors();
+        let mut set = HashMap::new();
+        set.insert(
+            "case-rear".to_string(),
+            FanSetting {
+                mode: Mode::Fixed,
+                fixed: 10,
+                ..FanSetting::default()
+            },
+        );
+        set.insert(
+            "case-front".to_string(),
+            FanSetting {
+                follow: Some("case-rear".into()),
+                ..FanSetting::default()
+            },
+        );
+        let copy = effective(&set, &fans, &sensors, "case-front").unwrap();
+        assert_eq!((copy.mode, copy.fixed, copy.follow.clone()), (Mode::Fixed, 10, None));
+        // the follower's own floor still holds
+        let front = fans.iter().find(|f| f.id == "case-front").unwrap();
+        assert!(target(&copy, front, &sensors).unwrap() >= front.floor);
+        // a leader that is not there, or a fan that follows itself: the fan keeps its own choice
+        set.get_mut("case-front").unwrap().follow = Some("nobody".into());
+        assert_eq!(effective(&set, &fans, &sensors, "case-front").unwrap().follow, None);
+    }
+
+    #[test]
+    fn a_fan_cannot_follow_itself_or_a_fan_that_follows() {
+        let hw: Arc<dyn Hardware> = Arc::new(Demo::new());
+        let hub = Hub::start(hw, None);
+        let own = |follow: &str| FanSetting {
+            follow: Some(follow.into()),
+            ..FanSetting::default()
+        };
+        hub.set_fan_setting("a", own("a"));
+        assert_eq!(hub.fan_setting("a").follow, None);
+        hub.set_fan_setting("b", own("c"));
+        hub.set_fan_setting("a", own("b"));
+        assert_eq!(hub.fan_setting("a").follow, None, "b follows c already");
+        // a leader that starts to follow lets go of those that followed it
+        hub.set_fan_setting("x", own("y"));
+        hub.set_fan_setting("y", own("z"));
+        assert_eq!(hub.fan_setting("x").follow, None);
+    }
+
+    #[test]
+    fn profiles_set_every_fan_that_can_be_driven() {
+        let hw = Demo::new();
+        let fans = hw.fans();
+        let silent = builtin_profile("silent", &fans).unwrap();
+        assert!(fans.iter().filter(|f| f.controllable).all(|f| silent[&f.id].mode == Mode::Curve));
+        assert!(fans.iter().filter(|f| !f.controllable).all(|f| !silent.contains_key(&f.id)));
+        assert!(builtin_profile("auto", &fans).unwrap().values().all(|s| s.mode == Mode::Auto));
+        assert!(builtin_profile("nope", &fans).is_none());
+        // even the quietest profile keeps a fan above its floor
+        let sensors = hw.sensors();
+        for f in fans.iter().filter(|f| f.controllable) {
+            assert!(target(&silent[&f.id], f, &sensors).is_none_or(|p| p >= f.floor));
+        }
+    }
+
+    #[test]
+    fn a_profile_is_applied_and_kept_by_name() {
+        let hw: Arc<dyn Hardware> = Arc::new(Demo::new());
+        let hub = Hub::start(hw, None);
+        for _ in 0..100 {
+            if hub.snapshot().loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        hub.apply_profile("performance").unwrap();
+        let id = hub.snapshot().fans.iter().find(|f| f.controllable).unwrap().id.clone();
+        assert_eq!(hub.fan_setting(&id).mode, Mode::Curve);
+        assert_eq!(hub.profile_names().1.as_deref(), Some("performance"));
+        hub.save_profile("Night").unwrap();
+        assert!(hub.save_profile("silent").is_err(), "a name of Nordath Control's own");
+        hub.apply_profile("auto").unwrap();
+        assert_eq!(hub.fan_setting(&id).mode, Mode::Auto);
+        hub.apply_profile("Night").unwrap();
+        assert_eq!(hub.fan_setting(&id).mode, Mode::Curve);
+        // a fan changed by hand ends the profile
+        hub.set_fan_setting(&id, FanSetting::default());
+        assert_eq!(hub.profile_names().1, None);
+        hub.delete_profile("Night");
+        assert!(hub.apply_profile("Night").is_err());
+    }
+
+    #[test]
+    fn a_fan_test_runs_the_speed_and_then_says_whether_the_fan_turned() {
+        let hw = Demo::new();
+        let shared = Mutex::new(Shared::default());
+        let mut applied = Applied::default();
+        step(&hw, &shared, &mut applied);
+        shared.lock().unwrap().tests.insert(
+            "case-rear".into(),
+            TestState::Running {
+                percent: 60,
+                until: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        step(&hw, &shared, &mut applied);
+        assert_eq!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, Some(60));
+        // time is up: the answer is kept, and the fan goes back to its device
+        shared.lock().unwrap().tests.insert(
+            "case-rear".into(),
+            TestState::Running {
+                percent: 60,
+                until: Instant::now(),
+            },
+        );
+        step(&hw, &shared, &mut applied);
+        let done = shared.lock().unwrap().tests["case-rear"].clone();
+        assert!(matches!(done, TestState::Done { percent: 60, ok: true, .. }), "{done:?}");
+        step(&hw, &shared, &mut applied);
+        assert_ne!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, Some(60));
+    }
+
+    /// A made-up machine: a processor whose temperature and power are set by the test, two fans and a pump that remember what they were asked.
+    struct Rig {
+        temp: Mutex<f32>,
+        power: Mutex<f32>,
+        /// The graphics card's temperature and power, when it has any.
+        gpu: Mutex<Option<(f32, f32)>>,
+        /// What the case fan reads.
+        rpm: Mutex<u32>,
+        asked: Mutex<HashMap<String, Option<u8>>>,
+    }
+
+    impl Rig {
+        fn new(temp: f32, power: f32) -> Rig {
+            Rig {
+                temp: Mutex::new(temp),
+                power: Mutex::new(power),
+                gpu: Mutex::new(None),
+                rpm: Mutex::new(900),
+                asked: Mutex::default(),
+            }
+        }
+    }
+
+    impl Hardware for Rig {
+        fn sensors(&self) -> Vec<Sensor> {
+            let mut gpu = Vec::new();
+            if let Some((t, w)) = *self.gpu.lock().unwrap() {
+                gpu.push(temp("gpu0-temp", t));
+                gpu.push(Sensor {
+                    id: "gpu0-power".into(),
+                    name: "Power".into(),
+                    group: "Graphics card".into(),
+                    kind: Kind::Watts,
+                    value: w,
+                });
+            }
+            let mut all = vec![
+                temp("cpu-temp", *self.temp.lock().unwrap()),
+                Sensor {
+                    id: "cpu-power".into(),
+                    name: "Power".into(),
+                    group: "Processor".into(),
+                    kind: Kind::Watts,
+                    value: *self.power.lock().unwrap(),
+                },
+            ];
+            all.extend(gpu);
+            all
+        }
+        fn fans(&self) -> Vec<Fan> {
+            let mut pump = fan(Zone::Cooler, 60);
+            pump.id = "pump".into();
+            pump.pump = true;
+            let mut card = fan(Zone::Gpu, 30);
+            card.id = "card".into();
+            let mut case = fan(Zone::Case, 20);
+            case.id = "case".into();
+            case.rpm = Some(*self.rpm.lock().unwrap());
+            vec![case, pump, card]
+        }
+        fn set_fan(&self, id: &str, percent: Option<u8>) -> Result<(), String> {
+            self.asked.lock().unwrap().insert(id.to_string(), percent);
+            Ok(())
+        }
+        fn lights(&self) -> Vec<LightZone> {
+            Vec::new()
+        }
+        fn set_light(&self, _id: &str, _light: Light) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore(&self) {}
+    }
+
+    fn smart_settings(shared: &Mutex<Shared>, calibrated: bool) {
+        let mut s = shared.lock().unwrap();
+        for id in ["case", "pump", "card"] {
+            s.settings.fans.insert(
+                id.into(),
+                FanSetting {
+                    mode: Mode::Smart,
+                    ..FanSetting::default()
+                },
+            );
+        }
+        if calibrated {
+            s.settings.calibration = Some(Calibration {
+                t0: 25.0,
+                resistance: vec![(30, 0.45), (55, 0.33), (100, 0.24)],
+                fans: Default::default(),
+                made: "2026-12-19".into(),
+            });
+        }
+    }
+
+    #[test]
+    fn smart_mode_leaves_the_fans_to_their_devices_until_there_is_a_benchmark() {
+        let rig = Rig::new(40.0, 30.0);
+        let shared = Mutex::new(Shared::default());
+        smart_settings(&shared, false);
+        let mut applied = Applied::default();
+        step(&rig, &shared, &mut applied);
+        let asked = rig.asked.lock().unwrap();
+        assert!(asked.get("case").copied().flatten().is_none());
+        assert!(asked.get("pump").copied().flatten().is_none());
+        // the card's fans are left to it while it is cool (no readings of it here)
+        assert!(asked.get("card").copied().flatten().is_none());
+    }
+
+    #[test]
+    fn smart_mode_runs_the_cooling_fans_quietly_and_keeps_the_pump_up() {
+        let rig = Rig::new(38.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        smart_settings(&shared, true);
+        let mut applied = Applied::default();
+        step(&rig, &shared, &mut applied);
+        let asked = rig.asked.lock().unwrap().clone();
+        let case = asked["case"].expect("driven");
+        let pump = asked["pump"].expect("driven");
+        assert!((20..=40).contains(&case), "{case}");
+        assert!(pump >= smart::PUMP_MIN, "{pump}");
+        assert!(shared.lock().unwrap().snapshot.smart.percent.is_some());
+    }
+
+    #[test]
+    fn the_benchmark_orders_the_fans_loads_the_processor_and_ends_on_a_reading_it_cannot_take() {
+        let rig = Rig::new(40.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        shared.lock().unwrap().smart.run = Some(Run::new("today".into()));
+        let mut applied = Applied::default();
+        step(&rig, &shared, &mut applied);
+        {
+            let asked = rig.asked.lock().unwrap();
+            assert_eq!(asked["case"], Some(55));
+            assert_eq!(asked["pump"], Some(smart::pump_speed()));
+            // the card is not part of it
+            assert!(!asked.contains_key("card"));
+        }
+        assert!(shared.lock().unwrap().snapshot.smart.running.is_some());
+        // the temperature can no longer be read: it stops, says why, and the load is gone
+        let blind = BlindRig(rig);
+        step(&blind, &shared, &mut applied);
+        let s = shared.lock().unwrap();
+        assert!(s.smart.run.is_none() && s.smart.load.is_none());
+        assert!(s.snapshot.smart.error.is_some());
+        assert!(s.settings.calibration.is_none());
+    }
+
+    /// The same machine with no sensors.
+    struct BlindRig(Rig);
+
+    impl Hardware for BlindRig {
+        fn sensors(&self) -> Vec<Sensor> {
+            Vec::new()
+        }
+        fn fans(&self) -> Vec<Fan> {
+            self.0.fans()
+        }
+        fn set_fan(&self, id: &str, percent: Option<u8>) -> Result<(), String> {
+            self.0.set_fan(id, percent)
+        }
+        fn lights(&self) -> Vec<LightZone> {
+            Vec::new()
+        }
+        fn set_light(&self, _id: &str, _light: Light) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore(&self) {}
+    }
+
+    #[test]
+    fn the_benchmark_will_not_start_without_the_readings_it_needs() {
+        let blind = BlindRig(Rig::new(40.0, 20.0));
+        let hub = Hub::start(Arc::new(blind), None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(hub.start_benchmark().is_err());
+    }
+
+    #[test]
+    fn the_calibration_is_kept_in_the_file_and_a_bad_one_is_dropped() {
+        let s = Settings {
+            calibration: Some(Calibration {
+                t0: 24.0,
+                resistance: vec![(30, 0.4), (100, 0.2)],
+                fans: Default::default(),
+                made: "2026-12-19".into(),
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        let mut v = s.to_json();
+        v["calibration"]["resistance"] = json!([[30, 0.1], [100, 0.5]]);
+        assert!(Settings::from_json(&v).calibration.is_none());
+    }
+
+    #[test]
+    fn the_date_is_made_without_a_calendar() {
+        let d = today();
+        assert_eq!(d.len(), 10);
+        assert!(d.starts_with("20"), "{d}");
+    }
+
+    #[test]
+    fn the_graphics_cards_fans_on_smart_are_driven_only_while_the_card_works() {
+        let rig = Rig::new(40.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        smart_settings(&shared, true);
+        let mut applied = Applied::default();
+        // cool and idle: left to the card
+        *rig.gpu.lock().unwrap() = Some((38.0, 30.0));
+        step(&rig, &shared, &mut applied);
+        assert!(rig.asked.lock().unwrap().get("card").copied().flatten().is_none());
+        // a game
+        *rig.gpu.lock().unwrap() = Some((68.0, 420.0));
+        step(&rig, &shared, &mut applied);
+        let card = rig.asked.lock().unwrap()["card"].expect("driven now");
+        assert!(card >= 35, "{card}");
+        assert!(shared.lock().unwrap().snapshot.smart.gpu_percent.is_some());
+    }
+
+    #[test]
+    fn a_fan_that_reads_nothing_after_being_asked_to_turn_is_reported_and_warned_about() {
+        let rig = Rig::new(40.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        {
+            let mut s = shared.lock().unwrap();
+            s.settings.fans.insert(
+                "case".into(),
+                FanSetting {
+                    mode: Mode::Fixed,
+                    fixed: 60,
+                    ..FanSetting::default()
+                },
+            );
+        }
+        let mut applied = Applied::default();
+        // it turned a moment ago, then stops
+        step(&rig, &shared, &mut applied);
+        *rig.rpm.lock().unwrap() = 0;
+        step(&rig, &shared, &mut applied);
+        // too early to judge
+        assert!(shared.lock().unwrap().snapshot.health.is_empty());
+        // it has been at 60% for a minute now
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("a clock that has run for a minute");
+        shared.lock().unwrap().asked_since.insert("case".into(), (Some(60), long_ago));
+        step(&rig, &shared, &mut applied);
+        assert_eq!(shared.lock().unwrap().snapshot.health.get("case"), Some(&Health::Stalled));
+        // it turns again
+        *rig.rpm.lock().unwrap() = 1200;
+        step(&rig, &shared, &mut applied);
+        assert!(!shared.lock().unwrap().snapshot.health.contains_key("case"));
+    }
+
+    #[test]
+    fn an_ignored_fan_is_not_judged_and_can_be_watched_again() {
+        let rig = Rig::new(40.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        shared.lock().unwrap().settings.fans.insert(
+            "case".into(),
+            FanSetting {
+                mode: Mode::Fixed,
+                fixed: 60,
+                ..FanSetting::default()
+            },
+        );
+        let mut applied = Applied::default();
+        step(&rig, &shared, &mut applied);
+        *rig.rpm.lock().unwrap() = 0;
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("a clock that has run for a minute");
+        shared.lock().unwrap().asked_since.insert("case".into(), (Some(60), long_ago));
+        shared.lock().unwrap().settings.ignored_fans.push("case".into());
+        step(&rig, &shared, &mut applied);
+        assert!(shared.lock().unwrap().snapshot.health.is_empty());
+        shared.lock().unwrap().settings.ignored_fans.clear();
+        step(&rig, &shared, &mut applied);
+        assert_eq!(shared.lock().unwrap().snapshot.health.get("case"), Some(&Health::Stalled));
+    }
+
+    #[test]
+    fn a_header_with_nothing_plugged_in_is_not_a_stalled_fan() {
+        let rig = Rig::new(40.0, 20.0);
+        *rig.rpm.lock().unwrap() = 0;
+        let shared = Mutex::new(Shared::default());
+        shared.lock().unwrap().settings.fans.insert(
+            "case".into(),
+            FanSetting {
+                mode: Mode::Fixed,
+                fixed: 60,
+                ..FanSetting::default()
+            },
+        );
+        let mut applied = Applied::default();
+        step(&rig, &shared, &mut applied);
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("a clock that has run for a minute");
+        shared.lock().unwrap().asked_since.insert("case".into(), (Some(60), long_ago));
+        step(&rig, &shared, &mut applied);
+        assert!(shared.lock().unwrap().snapshot.health.is_empty(), "it was never seen turning");
+    }
+
+    #[test]
+    fn a_fan_far_under_its_benchmark_speed_is_weak() {
+        let rig = Rig::new(40.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        {
+            let mut s = shared.lock().unwrap();
+            s.settings.fans.insert(
+                "case".into(),
+                FanSetting {
+                    mode: Mode::Fixed,
+                    fixed: 70,
+                    ..FanSetting::default()
+                },
+            );
+            let mut cal = Calibration {
+                t0: 25.0,
+                resistance: vec![(30, 0.45), (100, 0.24)],
+                fans: Default::default(),
+                made: String::new(),
+            };
+            cal.fans.insert("case".into(), vec![(25, 400), (100, 1900)]);
+            s.settings.calibration = Some(cal);
+        }
+        let mut applied = Applied::default();
+        *rig.rpm.lock().unwrap() = 500;
+        step(&rig, &shared, &mut applied);
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("a clock that has run for a minute");
+        shared.lock().unwrap().asked_since.insert("case".into(), (Some(70), long_ago));
+        step(&rig, &shared, &mut applied);
+        assert_eq!(shared.lock().unwrap().snapshot.health.get("case"), Some(&Health::Weak));
+    }
+
+    #[test]
+    fn the_options_are_kept() {
+        let s = Settings {
+            alerts_off: true,
+            autostart: true,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert!(!Settings::from_json(&json!({})).alerts_off);
+        let s = Settings {
+            ignored_fans: vec!["board-fan1".into()],
+            ..Settings::default()
+        };
+        assert_eq!(Settings::from_json(&s.to_json()).ignored_fans, s.ignored_fans);
+    }
+
+    /// A made-up machine with two lights, a case fan, a temperature and a list of running programs, all set by the test.
+    struct Desk {
+        temp: Mutex<f32>,
+        programs: Mutex<Vec<String>>,
+        lit: Mutex<HashMap<String, Light>>,
+        asked: Mutex<HashMap<String, Option<u8>>>,
+    }
+
+    impl Desk {
+        fn new() -> Arc<Desk> {
+            Arc::new(Desk {
+                temp: Mutex::new(40.0),
+                programs: Mutex::default(),
+                lit: Mutex::default(),
+                asked: Mutex::default(),
+            })
+        }
+        fn lit(&self, id: &str) -> Option<Light> {
+            self.lit.lock().unwrap().get(id).copied()
+        }
+    }
+
+    impl Hardware for Desk {
+        fn sensors(&self) -> Vec<Sensor> {
+            vec![temp("cpu-temp", *self.temp.lock().unwrap())]
+        }
+        fn fans(&self) -> Vec<Fan> {
+            let mut case = fan(Zone::Case, 20);
+            case.id = "case".into();
+            vec![case]
+        }
+        fn set_fan(&self, id: &str, percent: Option<u8>) -> Result<(), String> {
+            self.asked.lock().unwrap().insert(id.to_string(), percent);
+            Ok(())
+        }
+        fn lights(&self) -> Vec<LightZone> {
+            ["a", "b"]
+                .iter()
+                .map(|id| LightZone {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    device: "Desk".into(),
+                    light: Light::default(),
+                })
+                .collect()
+        }
+        fn set_light(&self, id: &str, light: Light) -> Result<(), String> {
+            self.lit.lock().unwrap().insert(id.to_string(), light);
+            Ok(())
+        }
+        fn processes(&self) -> Vec<String> {
+            self.programs.lock().unwrap().clone()
+        }
+        fn restore(&self) {}
+    }
+
+    fn wait(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn red() -> Light {
+        Light {
+            color: [255, 0, 0],
+            ..Light::default()
+        }
+    }
+
+    #[test]
+    fn one_light_for_every_light() {
+        let desk = Desk::new();
+        let hub = Hub::start(desk.clone(), None);
+        wait("loaded", || hub.snapshot().loaded);
+        hub.set_all_lights(red());
+        wait("both lit", || desk.lit("a") == Some(red()) && desk.lit("b") == Some(red()));
+    }
+
+    #[test]
+    fn a_scene_brings_back_the_lights_and_the_profile_it_kept() {
+        let desk = Desk::new();
+        let hub = Hub::start(desk.clone(), None);
+        wait("loaded", || hub.snapshot().loaded);
+        hub.set_all_lights(red());
+        hub.apply_profile("silent").unwrap();
+        hub.save_scene("Night").unwrap();
+        assert!(hub.save_scene("  ").is_err());
+        hub.set_all_lights(Light::default());
+        hub.apply_profile("performance").unwrap();
+        wait("default", || desk.lit("a") == Some(Light::default()));
+        hub.apply_scene("Night").unwrap();
+        wait("red again", || desk.lit("a") == Some(red()));
+        assert_eq!(hub.profile_names().1.as_deref(), Some("silent"));
+        assert!(hub.apply_scene("nope").is_err());
+        assert_eq!(hub.scenes(), vec![("Night".to_string(), Some("silent".to_string()))]);
+        hub.delete_scene("Night");
+        assert!(hub.scenes().is_empty());
+    }
+
+    #[test]
+    fn lights_that_follow_a_temperature_change_colour_with_it_and_stop_when_switched_off() {
+        let desk = Desk::new();
+        let hub = Hub::start(desk.clone(), None);
+        wait("loaded", || hub.snapshot().loaded);
+        let follow = Follow {
+            sensor: "cpu-temp".into(),
+            low: 40.0,
+            high: 80.0,
+            cool: [0, 0, 255],
+            hot: [255, 0, 0],
+        };
+        hub.set_follow(Some(follow), true);
+        wait("cool", || desk.lit("a").is_some_and(|l| l.color == [0, 0, 255]));
+        *desk.temp.lock().unwrap() = 90.0;
+        wait("hot", || desk.lit("b").is_some_and(|l| l.color == [255, 0, 0]));
+        // off: the player's own light is back
+        hub.set_all_lights(Light {
+            color: [0, 255, 0],
+            ..Light::default()
+        });
+        hub.set_follow(None, false);
+        wait("green", || desk.lit("a").is_some_and(|l| l.color == [0, 255, 0]));
+        // a follow that is on with no sensor reading does nothing
+        assert!(hub.follow().0.is_some() && !hub.follow().1);
+    }
+
+    #[test]
+    fn a_profile_follows_a_program_and_the_players_choice_comes_back_when_it_ends() {
+        let desk = Desk::new();
+        let hub = Hub::start(desk.clone(), None);
+        wait("loaded", || hub.snapshot().loaded);
+        hub.apply_profile("silent").unwrap();
+        assert!(hub.add_rule("C:\\Games\\Game.exe", "performance").is_ok());
+        assert!(hub.add_rule("x.exe", "nope").is_err());
+        assert!(hub.add_rule("", "silent").is_err());
+        assert_eq!(hub.rules()[0].process, "game.exe");
+        desk.programs.lock().unwrap().push("Game.EXE".into());
+        wait("performance", || hub.profile_names().1.as_deref() == Some("performance"));
+        desk.programs.lock().unwrap().clear();
+        wait("silent back", || hub.profile_names().1.as_deref() == Some("silent"));
+        // the player changed the profile while the program ran: it stays theirs
+        desk.programs.lock().unwrap().push("game.exe".into());
+        wait("performance again", || hub.profile_names().1.as_deref() == Some("performance"));
+        hub.apply_profile("balanced").unwrap();
+        desk.programs.lock().unwrap().clear();
+        std::thread::sleep(Duration::from_millis(1800));
+        assert_eq!(hub.profile_names().1.as_deref(), Some("balanced"));
+        hub.remove_rule("game.exe");
+        assert!(hub.rules().is_empty());
+    }
+
+    #[test]
+    fn scenes_follow_and_rules_survive_the_file() {
+        let mut s = Settings::default();
+        s.scenes.insert(
+            "Night".into(),
+            Scene {
+                lights: vec![("a".into(), red())],
+                profile: Some("silent".into()),
+            },
+        );
+        s.follow = Some(Follow {
+            sensor: "cpu-temp".into(),
+            low: 40.0,
+            high: 80.0,
+            cool: [0, 0, 255],
+            hot: [255, 0, 0],
+        });
+        s.follow_on = true;
+        s.rules.push(Rule {
+            process: "game.exe".into(),
+            profile: "balanced".into(),
+        });
+        let back = Settings::from_json(&s.to_json());
+        assert_eq!(back.scenes, s.scenes);
+        assert_eq!(back.follow, s.follow);
+        assert!(back.follow_on);
+        assert_eq!(back.rules, s.rules);
+        // nonsense is left out
+        let odd = Settings::from_json(
+            &json!({"followOn": true, "rules": [{"process": 5}, {"process": "a|b", "profile": "x"}], "scenes": {"x": 3}}),
+        );
+        assert!(!odd.follow_on && odd.rules.is_empty());
+    }
+}

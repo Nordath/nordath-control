@@ -1,0 +1,11 @@
+# Build output
+target/
+release/
+
+# Local notes and tool state
+.claude
+memory.md
+
+# Python caches
+__pycache__/
+*.pyc
