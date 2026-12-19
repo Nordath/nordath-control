@@ -2,4 +2,5 @@
 # Format, lints, tests and the copy rules before anything is pushed (do not skip with --no-verify).
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
+.githooks/main-only || exit 1
 exec ./scripts/check.sh

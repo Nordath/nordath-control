@@ -1,0 +1,13 @@
+#!/bin/sh
+# Every Nordath repo has one branch: main (dependabot/* aside). Called from .githooks/pre-push with the refs being pushed on stdin:
+# refuses to create or update any other branch. Tags and deletions pass.
+# Canonical copy: standards/main-only in nordath-dev; every repo carries it unchanged (scripts/contracts/check-standards.mjs).
+zero=0000000000000000000000000000000000000000
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/tags/*|refs/heads/dependabot/*) ;;
+    refs/heads/*) [ "$local_sha" = "$zero" ] && continue
+      echo "pre-push: $remote_ref refused. Nordath repos have one branch, main: commit there (docs/STANDARDS.md)." >&2; exit 1 ;;
+  esac
+done
+exit 0
