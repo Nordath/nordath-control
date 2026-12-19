@@ -1,6 +1,7 @@
 #!/bin/sh
 # Nordath's commit rules (docs/COMMITS.md in nordath-dev): Conventional Commits, a lowercase imperative subject of at most 72 characters,
 # no ending period, no em dash, and no AI attribution of any kind (see AGENTS.md). feat, fix and perf never skip CI.
+# Canonical copy: standards/commit-msg in nordath-dev; every repo carries it unchanged (scripts/contracts/check-standards.mjs).
 msg="$1"
 subject=$(grep -v '^#' "$msg" | sed -n '1p')
 
@@ -15,6 +16,8 @@ printf '%s' "$subject" | grep -qE '^(feat|fix|refactor|perf|test|style|chore|doc
   fail "the subject must read '<type>(<scope>): <lowercase imperative summary>' with a type of feat, fix, refactor, perf, test, style, chore or docs."
 [ "$(printf '%s' "$subject" | wc -m)" -le 72 ] || fail "the subject is longer than 72 characters."
 printf '%s' "$subject" | sed 's/ \[skip ci\]$//' | grep -q '\.$' && fail "the subject must not end with a period."
+printf '%s' "$subject" | sed -E 's/^[a-z]+(\([a-z0-9-]+\))?!?: //' | grep -qE '^(added|fixed|updated|removed|changed|fixes|adds|updates|removes|changes|adding|fixing|updating|removing|changing)( |$)' &&
+  fail "use the imperative present tense (add, fix, update)."
 printf '%s' "$subject" | grep -qE '^(feat|fix|perf)' && printf '%s' "$subject" | grep -q '\[skip ci\]' &&
   fail "feat, fix and perf commits ship behaviour: they may never carry [skip ci]."
 grep -q "$(printf '\342\200\224')" "$msg" && fail "no em dash: use a hyphen."

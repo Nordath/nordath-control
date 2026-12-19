@@ -1,0 +1,15 @@
+name: Commit messages
+
+# Calls the shared check in Nordath/.github: every commit this push or pull request adds follows docs/COMMITS.md in nordath-dev.
+# Canonical copy: standards/commit-lint.yml in nordath-dev.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  commit-messages:
+    uses: Nordath/.github/.github/workflows/commit-lint.yml@main
