@@ -29,8 +29,8 @@ step "the page script parses" bash -c 'command -v node >/dev/null || exit 0; nod
 # Nordath's copy rules: no em dash anywhere, no AI name or attribution in the files
 EM=$(printf '\342\200\224')
 step "no em dash" bash -c "! git -C '$ROOT' ls-files -z | xargs -0 grep -I -l '$EM'"
-# (AGENTS.md, this script and the hook state the rule, so they are left out of the search)
-step "no AI attribution" bash -c "! git -C '$ROOT' ls-files -z -- ':!AGENTS.md' ':!scripts/check.sh' ':!.githooks' | xargs -0 grep -I -n -i -E 'co-authored-by|generated with'"
+# (this script and the hook state the rule, so they are left out of the search)
+step "no AI attribution" bash -c "! git -C '$ROOT' ls-files -z -- ':!scripts/check.sh' ':!.githooks' | xargs -0 grep -I -n -i -E 'co-authored-by|generated with'"
 step "no secrets" bash -c "! git -C '$ROOT' ls-files -z | xargs -0 grep -I -n -E '(sk|rk)_(live|test)_[A-Za-z0-9]{10,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY'"
 step "shell scripts parse" bash -c "for f in '$ROOT'/scripts/*.sh '$ROOT'/.githooks/*; do bash -n \"\$f\" || exit 1; done"
 
