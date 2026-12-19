@@ -270,6 +270,8 @@ pub fn state_json(app: &App) -> Value {
             "seconds": crate::hardware::smart::total_seconds(),
         },
         "options": {"autostart": app.hub.options().0, "alerts": app.hub.options().1},
+        "terms": {"version": crate::hub::TERMS_VERSION, "accepted": app.hub.terms() == crate::hub::TERMS_VERSION},
+        "upkeep": app.hub.upkeep().iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
         "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json())},
         "rules": app.hub.rules().iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
@@ -382,6 +384,17 @@ fn route(app: &App, req: &Request) -> Response {
                 }
                 Some(_) => Response::error(400, "This fan can be read but not driven."),
                 None => Response::error(404, "No such fan."),
+            }
+        }
+        ("POST", "/api/terms") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let version = v.get("version").and_then(Value::as_u64).unwrap_or(0) as u32;
+            match app.hub.accept_terms(version) {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
             }
         }
         ("POST", "/api/options") => {
@@ -961,6 +974,35 @@ mod tests {
         assert!(v["result"]["isError"].is_null());
     }
 
+    #[test]
+    fn the_notice_is_asked_until_it_is_accepted_and_the_upkeep_is_in_the_state() {
+        let app = app();
+        let st = state_of(&app);
+        assert_eq!(st["terms"]["accepted"], false);
+        let version = st["terms"]["version"].as_u64().unwrap();
+        assert_eq!(status(&app, post("/api/terms", r#"{"version":0}"#)), 400);
+        assert_eq!(status(&app, post("/api/terms", &format!(r#"{{"version":{}}}"#, version + 1))), 400);
+        assert_eq!(state_of(&app)["terms"]["accepted"], false);
+        assert_eq!(status(&app, post("/api/terms", &format!(r#"{{"version":{version}}}"#))), 200);
+        assert_eq!(state_of(&app)["terms"]["accepted"], true);
+        // a request that does not carry the key cannot accept it for the player
+        assert_eq!(
+            status(
+                &app,
+                request(
+                    "POST",
+                    "/api/terms",
+                    &[("origin", "http://127.0.0.1:4711"), ("content-type", "application/json")],
+                    b"{}"
+                )
+            ),
+            403
+        );
+        let upkeep = state_of(&app)["upkeep"].clone();
+        assert_eq!(upkeep.as_array().unwrap().len(), 2);
+        assert_eq!(upkeep[0]["verdict"], "learning");
+    }
+
     fn state_of(app: &App) -> Value {
         serde_json::from_slice(&handle(app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")])).body).unwrap()
     }
@@ -1068,5 +1110,8 @@ mod tests {
         assert_eq!(call("apply_scene", json!({"name": "nope"}))["result"]["isError"], true);
         assert_eq!(call("set_fan", json!({"id": "x", "mode": "smart"}))["result"]["isError"], true);
         assert!(call("get_monitors", json!({}))["result"]["isError"].is_null());
+        let upkeep = call("get_maintenance", json!({}));
+        assert!(upkeep["result"]["isError"].is_null());
+        assert!(upkeep["result"]["content"][0]["text"].as_str().unwrap().contains("learning"));
     }
 }

@@ -1051,6 +1051,13 @@ function checkPage(root) {
   root.append(h('div', { class: 'card checksum ' + c.worst }, h('div', { class: 'name' }, summary)));
   for (const i of c.items)
     root.append(h('div', { class: 'dev roomy check ' + i.status }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, mark[i.status]), h('div', { class: 'meta' }, h('div', { class: 'n' }, i.title), h('div', { class: 's' }, i.detail))));
+  const word = { learning: 'Learning', steady: 'Steady', cooler: 'Cooler', hotter: 'Hotter', 'much-hotter': 'Much hotter' };
+  const tone = { learning: 'ok', steady: 'ok', cooler: 'ok', hotter: 'warn', 'much-hotter': 'fail' };
+  root.append(h('section', { class: 'section' }, h('h2', null, 'Maintenance'),
+    h('p', { class: 'note' }, 'Is a part hotter than it used to be at the same load? Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
+  for (const i of state.upkeep)
+    root.append(h('div', { class: 'dev roomy check ' + tone[i.verdict] }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, i.verdict === 'learning' ? '·' : mark[tone[i.verdict]]),
+      h('div', { class: 'meta' }, h('div', { class: 'n' }, `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
   return () => {};
 }
 
@@ -1096,6 +1103,14 @@ function mcpPage(root) {
 }
 
 // ---------- settings
+// The notice (raise TERMS_VERSION in hub.rs when this text changes, so that it is asked again)
+const NOTICE = [
+  "Nordath Control reads your PC's sensors and can change fan speeds, lights, screen brightness and USB devices. Changing how hardware runs always carries some risk.",
+  'It is provided as it is, with no warranty of any kind, and you use it at your own risk.',
+  'To the fullest extent the law allows, Nordath and the people who make Nordath Control are not responsible for any damage, loss of data, hardware failure, lost warranty or other loss that comes from using it. That includes a bug, a wrong reading, or a setting chosen by you or by an assistant you connected through MCP.',
+  'It is not professional advice, and its maintenance insights are estimates from past readings. This notice does not take away any right that the law does not let you give up.',
+];
+
 function settingsPage(root) {
   const o = state.options;
   const row = (title, text, on, key) => {
@@ -1110,6 +1125,7 @@ function settingsPage(root) {
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Updates'),
       h('div', { class: 's' }, `You have version ${state.version}. Nordath Control looks at the releases only when you ask; nothing is downloaded or installed by itself.`)),
     h('button', { class: 'btn', onclick: () => api('/api/update/check') }, 'Check for updates')));
+  root.append(h('section', { class: 'section' }, h('h2', null, 'Notice'), ...NOTICE.map((t) => h('p', { class: 'note' }, t))));
   const names = [...state.profiles.builtin.filter((b) => b.key !== 'smart' || state.smart.made).map((b) => [b.key, b.name]), ...state.profiles.own.map((n) => [n, n])];
   const nameOf = (k) => (names.find((n) => n[0] === k) || [k, k])[1];
   const list = state.rules.map((r) => h('div', { class: 'dev roomy' }, h('div', { class: 'meta' }, h('div', { class: 'n' }, r.process), h('div', { class: 's' }, 'Fan profile: ' + nameOf(r.profile))),
@@ -1227,6 +1243,10 @@ function renderOverlay() {
   if (gone) {
     box = h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control has quit'), h('p', null, 'You can close this window. Start Nordath Control again to bring it back.'));
     sig = 'gone';
+  } else if (state && state.terms && !state.terms.accepted) {
+    box = h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true' }, h('h3', null, 'Before you start'), ...NOTICE.map((t) => h('p', null, t)),
+      h('div', { class: 'buttons' }, h('button', { class: 'btn primary', onclick: () => api('/api/terms', { version: state.terms.version }) }, 'I understand and accept')));
+    sig = 'terms';
   } else if (state && state.smart.running && !benchHidden) {
     if (!bench) bench = benchDialog();
     box = bench.box;

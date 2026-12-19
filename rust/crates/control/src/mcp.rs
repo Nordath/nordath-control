@@ -121,6 +121,12 @@ fn tools() -> Value {
             }),
             &[]
         ),
+        tool(
+            "get_maintenance",
+            "Does the processor or the graphics card run hotter than it used to at the same load? The last week compared with what is older than two weeks, band of power by band of power (a daily summary kept for a year). It may say it is still learning.",
+            json!({}),
+            &[]
+        ),
         tool("get_smart", "Smart cooling: whether the benchmark was made, whether it is running and how far, and what the fans are asked.", json!({}), &[]),
         tool(
             "start_benchmark",
@@ -232,6 +238,7 @@ fn call(app: &App, name: &str, args: &Value) -> Value {
             let minutes = args.get("minutes").and_then(Value::as_u64).unwrap_or(60).clamp(1, 4320) as usize;
             text(&crate::history::summarize(&app.hub.minutes(id, minutes), 12))
         }
+        "get_maintenance" => text(&state()["upkeep"]),
         "get_smart" => text(&state()["smart"]),
         "start_benchmark" => match app.hub.start_benchmark() {
             Ok(()) => text(&json!({"ok": true})),

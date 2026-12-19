@@ -8,6 +8,7 @@ use crate::automation::{self, Follow, Rule, Scene};
 use crate::hardware::smart::{self, Calibration, Controller, GpuCooling, Run};
 use crate::hardware::{Effect, Fan, Hardware, Kind, Light, LightZone, Sensor, Zone};
 use crate::history::{self, History};
+use crate::maintenance::Maintenance;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -16,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often the hardware is read.
+/// The version of the notice the player accepts (use at your own risk, no warranty). Raise it when the text changes, so that it is asked again.
+pub const TERMS_VERSION: u32 = 1;
 const TICK: Duration = Duration::from_millis(1500);
 /// How many readings are kept for the little graphs.
 const HISTORY: usize = 80;
@@ -297,6 +300,8 @@ pub struct Settings {
     pub rules: Vec<Rule>,
     /// Fans the player does not want to hear about (an empty header reads 0 RPM, and so does a fan that is out of the PC).
     pub ignored_fans: Vec<String>,
+    /// The version of the notice (use at your own risk, no warranty) the player has accepted; 0 when none.
+    pub terms: u32,
 }
 
 impl Settings {
@@ -322,7 +327,7 @@ impl Settings {
                    "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
                "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on,
                "rules": self.rules.iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
-               "ignoredFans": self.ignored_fans})
+               "ignoredFans": self.ignored_fans, "terms": self.terms})
     }
 
     /// Reads what `to_json` wrote; whatever does not make sense is left out, so an edited or old file never stops the program.
@@ -346,6 +351,7 @@ impl Settings {
         out.profile = v.get("profile").and_then(Value::as_str).map(str::to_string);
         out.calibration = v.get("calibration").and_then(Calibration::from_json);
         out.gpu_model = v.get("gpuModel").and_then(Calibration::from_json);
+        out.terms = v.get("terms").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
         out.alerts_off = v.get("alertsOff").and_then(Value::as_bool).unwrap_or(false);
         out.autostart = v.get("autostart").and_then(Value::as_bool).unwrap_or(false);
         if let Some(lights) = v.get("lights").and_then(Value::as_object) {
@@ -541,6 +547,8 @@ struct Shared {
     auto: Option<(String, Option<String>)>,
     /// The averages of the main readings, a minute each, kept in `history.json`.
     minutes: History,
+    /// The temperature at the same load, a day at a time for a year (`maintenance.json`).
+    upkeep: Maintenance,
     last_minutes_saved: Option<Instant>,
     /// The screens whose brightness can be set, read every half minute (it is slow).
     monitors: Vec<crate::hardware::Monitor>,
@@ -656,6 +664,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         s.minutes.record(epoch, &kept);
+        s.upkeep.record(epoch, &kept);
         // the program rules: a profile while a listed program runs, and the player's own choice back when it ends
         let wanted = automation::pick(&s.settings.rules, &running).cloned();
         match (&s.auto, wanted) {
@@ -983,9 +992,17 @@ impl Hub {
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .map(|v| History::from_json(&v))
             .unwrap_or_default();
+        let upkeep_path = store.as_ref().and_then(|p| p.parent()).map(|d| d.join("maintenance.json"));
+        let upkeep = upkeep_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| Maintenance::from_json(&v))
+            .unwrap_or_default();
         let shared = Arc::new(Mutex::new(Shared {
             settings,
             minutes,
+            upkeep,
             ..Shared::default()
         }));
         let (wake, unsaved) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -1015,8 +1032,12 @@ impl Hub {
                     if s.last_minutes_saved.is_none_or(|t| t.elapsed() > Duration::from_secs(300)) && !s.minutes.is_empty() {
                         s.last_minutes_saved = Some(Instant::now());
                         let json = s.minutes.to_json().to_string();
+                        let upkeep = s.upkeep.to_json().to_string();
                         drop(s);
                         let _ = std::fs::write(path, json);
+                        if let Some(path) = &upkeep_path {
+                            let _ = std::fs::write(path, upkeep);
+                        }
                     }
                 }
                 let started = Instant::now();
@@ -1158,6 +1179,29 @@ impl Hub {
     pub fn options(&self) -> (bool, bool) {
         let s = self.shared.lock().unwrap();
         (s.settings.autostart, !s.settings.alerts_off)
+    }
+
+    /// The notice's version the player accepted (0: none yet).
+    pub fn terms(&self) -> u32 {
+        self.shared.lock().unwrap().settings.terms
+    }
+
+    /// The player accepts the notice of version `version` (never an older one than what is current).
+    pub fn accept_terms(&self, version: u32) -> Result<(), String> {
+        if version != TERMS_VERSION {
+            return Err("that notice is not the current one".into());
+        }
+        self.shared.lock().unwrap().settings.terms = version;
+        self.changed();
+        Ok(())
+    }
+
+    /// What the last weeks say about each part's temperature at the same load.
+    pub fn upkeep(&self) -> Vec<crate::maintenance::Insight> {
+        let today = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() / 86_400);
+        self.shared.lock().unwrap().upkeep.insights(today)
     }
 
     pub fn set_options(&self, autostart: Option<bool>, alerts: Option<bool>) -> Result<(), String> {
@@ -2026,6 +2070,27 @@ mod tests {
         shared.lock().unwrap().asked_since.insert("case".into(), (Some(70), long_ago));
         step(&rig, &shared, &mut applied);
         assert_eq!(shared.lock().unwrap().snapshot.health.get("case"), Some(&Health::Weak));
+    }
+
+    #[test]
+    fn the_notice_is_kept_and_only_the_current_one_counts() {
+        let s = Settings {
+            terms: TERMS_VERSION,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::from_json(&s.to_json()).terms, TERMS_VERSION);
+        assert_eq!(Settings::from_json(&json!({})).terms, 0, "nothing is accepted by default");
+        assert_eq!(Settings::from_json(&json!({"terms": -3})).terms, 0);
+        let hub = Hub::start(Arc::new(crate::hardware::Demo::new()), None);
+        assert_eq!(hub.terms(), 0);
+        assert!(
+            hub.accept_terms(TERMS_VERSION + 1).is_err(),
+            "a notice that is not the current one is refused"
+        );
+        assert!(hub.accept_terms(0).is_err());
+        assert_eq!(hub.terms(), 0);
+        hub.accept_terms(TERMS_VERSION).unwrap();
+        assert_eq!(hub.terms(), TERMS_VERSION);
     }
 
     #[test]
