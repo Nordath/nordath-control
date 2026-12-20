@@ -14,11 +14,13 @@
 use std::collections::BTreeMap;
 
 /// The temperature the controller aims to stay under.
-pub const TARGET: f32 = 72.0;
+pub const TARGET: f32 = 75.0;
 /// Above this, whatever the model says, the fans are at full speed.
-pub const PANIC: f32 = 80.0;
-/// The speeds the thermal part of the calibration visits.
-pub const LEVELS: [u8; 3] = [30, 55, 100];
+pub const PANIC: f32 = 85.0;
+/// When the target cannot be reached at any speed, the fans stop at the speed past which more air buys less than this many degrees.
+pub const WORTH: f32 = 3.0;
+/// Within this many degrees of the panic temperature the fans stop being thrifty and go for the lowest temperature they can.
+pub const FULL_EFFORT_BELOW_PANIC: f32 = 2.0;
 /// The speeds the fans are read at.
 pub const MAP_STEPS: [u8; 6] = [25, 40, 55, 70, 85, 100];
 /// The pump never goes under this while the profile is on.
@@ -79,6 +81,20 @@ impl Calibration {
             }
         }
         100.0
+    }
+
+    /// [`Calibration::needed_percent`], except that a target nobody can reach does not mean full speed: past a point more air buys a degree or two for a lot
+    /// of noise, so it stops at the lowest speed that is within [`WORTH`] degrees of what full speed gives.
+    pub fn worthwhile_percent(&self, watts: f32, target: f32, trim: f32) -> f32 {
+        let wanted = self.needed_percent(watts, target, trim);
+        if wanted < 100.0 {
+            return wanted;
+        }
+        let full = self.r_at(100.0);
+        let first = self.resistance[0].0;
+        (first..100)
+            .find(|p| watts * (self.r_at(*p as f32) - full) <= WORTH)
+            .map_or(100.0, f32::from)
     }
 
     /// What the graphics card's cooling is believed to be before anything was measured: a card of this class at idle sits a few degrees over the room, and a
@@ -339,7 +355,12 @@ impl Controller {
         let predicted = cal.t0 + self.p_slow * cal.r_at(self.percent);
         self.trim = (self.trim + (t - predicted - self.trim) * (dt / 300.0)).clamp(-self.limits.trim_max, self.limits.trim_max);
 
-        let want = cal.needed_percent(p_eff, self.limits.target, self.trim);
+        // close to the panic temperature every degree counts; further from it, a speed that buys almost nothing is not asked
+        let want = if t >= self.limits.panic - FULL_EFFORT_BELOW_PANIC {
+            cal.needed_percent(p_eff, self.limits.target, self.trim)
+        } else {
+            cal.worthwhile_percent(p_eff, self.limits.target, self.trim)
+        };
         // a reading above the limit is not smoothed: it goes to full speed at once
         if temp >= self.limits.panic {
             self.percent = 100.0;
@@ -353,7 +374,7 @@ impl Controller {
             // patient for ten seconds (a burst is over by then), unless it is already warm
             if self.up_for >= 10.0 || near {
                 // gently when there is time, fast when the processor is already near its limit, at once above the target
-                let rate = if t >= TARGET {
+                let rate = if t >= self.limits.target {
                     40.0
                 } else if near {
                     12.0
@@ -460,24 +481,44 @@ enum Phase {
     Cooldown,
 }
 
-/// The order of the thermal levels: the middle one first, because the idle reading is taken at it.
-const LEVEL_ORDER: [u8; 3] = [55, 30, 100];
+/// The order of the thermal levels: the middle one first, because the idle reading is taken at it. The quietest comes last: it is the one that gets hot.
+const LEVEL_ORDER: [u8; 4] = [55, 100, 75, 30];
 const IDLE_FOR: f32 = 30.0;
 const MAP_FOR: f32 = 8.0;
-const LEVEL_FOR: f32 = 75.0;
+/// A loaded level lasts until the temperature has settled, at least [`LEVEL_MIN`] and at most this long. A liquid cooler's water takes minutes to warm,
+/// so a short level only sees the processor's own fast response and makes the fans look useless.
+const LEVEL_MAX: f32 = 150.0;
+/// How long a level usually takes, for the progress bar.
+const LEVEL_TYPICAL: f32 = 100.0;
 const COOLDOWN: f32 = 20.0;
-/// Seconds at the end of a stage that are averaged.
+/// Seconds at the end of an idle or map stage that are averaged.
 const AVERAGE_LAST: f32 = 15.0;
-/// A loaded level that gets this warm (after [`LEVEL_MIN`] seconds) is ended early: its reading is a little optimistic, which the controller
-/// learns to correct, and the processor is not cooked to get it.
+/// A loaded level is read through three windows of this many seconds, the last ones before it ends.
+const WINDOW: f32 = 15.0;
+const LEVEL_MIN: f32 = 3.0 * WINDOW;
+/// A level has settled when its last two windows differ by less than this many degrees.
+const SETTLED: f32 = 0.4;
+/// A loaded level that gets this warm (after [`LEVEL_MIN`] seconds) is ended early and read for where it was heading, so the processor is not cooked
+/// to get the reading.
 const LEVEL_LIMIT: f32 = 80.0;
-const LEVEL_MIN: f32 = 20.0;
+/// The most a reading is raised for what it was still heading for.
+const EXTRA_MAX: f32 = 12.0;
 /// A reading this hot ends the benchmark.
 pub const ABORT_AT: f32 = 88.0;
 
 /// How long the benchmark takes, for the page.
 pub fn total_seconds() -> f32 {
-    IDLE_FOR + MAP_FOR * MAP_STEPS.len() as f32 + LEVEL_FOR * LEVEL_ORDER.len() as f32 + COOLDOWN
+    IDLE_FOR + MAP_FOR * MAP_STEPS.len() as f32 + LEVEL_TYPICAL * LEVEL_ORDER.len() as f32 + COOLDOWN
+}
+
+/// Where a temperature that is settling is heading, from three averages taken at equal intervals (each step a fixed fraction of the one before, which is
+/// how a cooler soaks up heat): the last one plus what is left. A reading that is not slowing down is taken as it is.
+pub fn settled(a: f32, b: f32, c: f32) -> f32 {
+    let (d1, d2) = (b - a, c - b);
+    if d1 * d2 <= 0.0 || d2.abs() >= d1.abs() {
+        return c;
+    }
+    c + (d2 * d2 / (d1 - d2)).clamp(-EXTRA_MAX, EXTRA_MAX)
 }
 
 pub fn pump_speed() -> u8 {
@@ -512,13 +553,14 @@ pub struct Progress {
     pub step_percent: u8,
 }
 
-/// The steps of the benchmark, as the page lists them.
-pub const STEPS: [&str; 6] = [
+/// The steps of the benchmark, as the page lists them (one per entry of `LEVEL_ORDER`, between the map and the cooldown).
+pub const STEPS: [&str; 7] = [
     "The PC at rest",
     "The fans' speeds",
     "Load, fans at 55%",
-    "Load, fans at 30%",
     "Load, fans at 100%",
+    "Load, fans at 75%",
+    "Load, fans at 30%",
     "Cooling down",
 ];
 
@@ -555,7 +597,7 @@ impl Run {
             Phase::IdleMid => 0,
             Phase::Map(_) => 1,
             Phase::LoadLevel(i) => 2 + i as u8,
-            Phase::Cooldown => 5,
+            Phase::Cooldown => 2 + LEVEL_ORDER.len() as u8,
         };
         Progress {
             percent: ((self.elapsed / total_seconds()) * 100.0).min(99.0) as u8,
@@ -571,6 +613,24 @@ impl Run {
         (!used.is_empty()).then(|| used.iter().sum::<f32>() / used.len() as f32)
     }
 
+    /// The averages of the last three windows of a loaded level, and the power over the last one, once there are that many readings.
+    fn windows(&self) -> Option<(f32, f32, f32, f32)> {
+        if self.at < LEVEL_MIN {
+            return None;
+        }
+        let avg = |readings: &[(f32, f32)], from: f32, to: f32| {
+            let used: Vec<f32> = readings.iter().filter(|(t, _)| *t > from && *t <= to).map(|(_, v)| *v).collect();
+            (!used.is_empty()).then(|| used.iter().sum::<f32>() / used.len() as f32)
+        };
+        let end = self.at;
+        Some((
+            avg(&self.temps, end - 3.0 * WINDOW, end - 2.0 * WINDOW)?,
+            avg(&self.temps, end - 2.0 * WINDOW, end - WINDOW)?,
+            avg(&self.temps, end - WINDOW, end)?,
+            avg(&self.watts, end - WINDOW, end)?,
+        ))
+    }
+
     fn speed(&self) -> u8 {
         match self.phase {
             Phase::IdleMid => 55,
@@ -584,7 +644,7 @@ impl Run {
         match self.phase {
             Phase::IdleMid => IDLE_FOR,
             Phase::Map(_) => MAP_FOR,
-            Phase::LoadLevel(_) => LEVEL_FOR,
+            Phase::LoadLevel(_) => LEVEL_MAX,
             Phase::Cooldown => COOLDOWN,
         }
     }
@@ -603,10 +663,16 @@ impl Run {
                 self.rpm.entry(id.clone()).or_default().push((self.at, *rpm));
             }
         }
-        let early = matches!(self.phase, Phase::LoadLevel(_)) && self.at >= LEVEL_MIN && temp >= LEVEL_LIMIT;
-        if self.at >= self.duration() || early {
+        let loaded = matches!(self.phase, Phase::LoadLevel(_));
+        let windows = if loaded { self.windows() } else { None };
+        let early = temp >= LEVEL_LIMIT && windows.is_some();
+        let calm = windows.is_some_and(|(_, b, c, _)| (c - b).abs() < SETTLED);
+        if self.at >= self.duration() || early || calm {
             let from = self.at - AVERAGE_LAST;
-            let (t, p) = (Run::average(&self.temps, from), Run::average(&self.watts, from));
+            let (t, p) = match windows {
+                Some((a, b, c, watts)) => (Some(settled(a, b, c)), Some(watts)),
+                None => (Run::average(&self.temps, from), Run::average(&self.watts, from)),
+            };
             match self.phase {
                 Phase::IdleMid => {
                     if let (Some(t), Some(p)) = (t, p) {
@@ -764,7 +830,7 @@ mod tests {
         let m = model();
         let mut c = Controller::new(40.0);
         c.step(&m, 60.0, 80.0, 1.0);
-        c.step(&m, 83.0, 80.0, 1.0);
+        c.step(&m, PANIC + 1.0, 80.0, 1.0);
         assert_eq!(c.percent, 100.0);
         // cool again at a light load: it does not drop at once
         for _ in 0..30 {
@@ -854,12 +920,13 @@ mod tests {
         let loaded = (25.0 + 110.0 * Plant::r(55.0), 110.0);
         let levels = [
             (55u8, loaded.0, 110.0),
-            (30, 25.0 + 110.0 * Plant::r(30.0), 110.0),
             (100, 25.0 + 110.0 * Plant::r(100.0), 110.0),
+            (75, 25.0 + 110.0 * Plant::r(75.0), 110.0),
+            (30, 25.0 + 110.0 * Plant::r(30.0), 110.0),
         ];
         let c = fit(idle, loaded, &levels, BTreeMap::new(), "today".into()).unwrap();
         assert!((c.t0 - 25.0).abs() < 0.1, "{}", c.t0);
-        assert_eq!(c.resistance.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![30, 55, 100]);
+        assert_eq!(c.resistance.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![30, 55, 75, 100]);
         for (p, r) in &c.resistance {
             assert!((r - Plant::r(*p as f32)).abs() < 0.01, "{p}: {r}");
         }
@@ -946,6 +1013,116 @@ mod tests {
             let _ = run.tick(1.0, 40.0, 15.0, &[]);
         }
         assert!(run.progress().percent > 10);
-        assert!(total_seconds() > 200.0 && total_seconds() < 400.0);
+        assert!(total_seconds() > 300.0 && total_seconds() < 700.0);
+        assert_eq!(STEPS.len(), 3 + LEVEL_ORDER.len());
+    }
+
+    /// A liquid-cooled processor: it answers at once, but the loop's water soaks heat for minutes, and a faster fan only helps once the water is warm.
+    struct Loop {
+        die: f32,
+        water: f32,
+    }
+
+    impl Loop {
+        fn r_die() -> f32 {
+            0.20
+        }
+
+        fn r_rad(fan: f32) -> f32 {
+            // 0.16 °C/W at 30%, 0.06 at 100%
+            0.16 - (fan - 30.0) * (0.10 / 70.0)
+        }
+
+        fn step(&mut self, dt: f32, watts: f32, fan: f32) -> f32 {
+            let water_steady = 25.0 + watts * Loop::r_rad(fan);
+            self.water += (water_steady - self.water) * (1.0 - (-dt / 120.0).exp());
+            self.die = self.water + watts * Loop::r_die();
+            self.die
+        }
+    }
+
+    #[test]
+    fn the_benchmark_waits_for_the_water_and_finds_what_the_fans_really_do() {
+        let mut plant = Loop { die: 30.0, water: 28.0 };
+        let mut run = Run::new("today".into());
+        let mut order = run.first_order();
+        let mut result = None;
+        for _ in 0..2000 {
+            let watts = if order.load { 120.0 } else { 15.0 };
+            let t = plant.step(1.0, watts, order.fans as f32);
+            match run.tick(1.0, t, watts, &[]) {
+                Outcome::Running(o) => order = o,
+                Outcome::Done(r) => {
+                    result = Some(r);
+                    break;
+                }
+            }
+        }
+        let c = result.expect("it ends").expect("and makes a model");
+        // 100% against 30% is worth about 0.10 °C per watt in steady state: the old 75 s levels saw a third of that
+        let gain = c.r_at(30.0) - c.r_at(100.0);
+        assert!((0.07..0.13).contains(&gain), "{gain}");
+        let steady = |p: f32| (25.0 + Loop::r_die() * 120.0 + Loop::r_rad(p) * 120.0 - c.t0) / 120.0;
+        assert!(
+            (c.r_at(55.0) - steady(55.0)).abs() < 0.03,
+            "{} against {}",
+            c.r_at(55.0),
+            steady(55.0)
+        );
+    }
+
+    #[test]
+    fn a_temperature_that_is_settling_is_read_for_where_it_is_heading() {
+        // 60, then 8 °C more, then 4 more: another 4 to come in all
+        assert!((settled(60.0, 68.0, 72.0) - 76.0).abs() < 0.01);
+        // falling works the same way
+        assert!((settled(80.0, 72.0, 68.0) - 64.0).abs() < 0.01);
+        // flat, noisy or still speeding up: taken as read
+        assert_eq!(settled(70.0, 70.1, 70.1), 70.1);
+        assert_eq!(settled(60.0, 62.0, 66.0), 66.0);
+        assert_eq!(settled(60.0, 64.0, 63.0), 63.0);
+        // and never trusted for more than a few degrees
+        assert!(settled(60.0, 70.0, 79.9) <= 79.9 + EXTRA_MAX);
+    }
+
+    #[test]
+    fn a_target_nobody_can_reach_does_not_mean_full_speed() {
+        // this cooler: air hardly matters (0.34 °C/W at 40%, 0.32 at 100%), as on a processor limited by its own die
+        let m = Calibration {
+            t0: 33.0,
+            resistance: vec![(30, 0.345), (55, 0.335), (100, 0.32)],
+            fans: BTreeMap::new(),
+            made: String::new(),
+        };
+        // 140 W cannot be held at 75 °C at any speed, and full speed gains under 3.5 degrees over a slow fan
+        assert_eq!(m.needed_percent(140.0, TARGET, 0.0), 100.0);
+        let p = m.worthwhile_percent(140.0, TARGET, 0.0);
+        assert!(p < 60.0, "{p}");
+        assert!(140.0 * (m.r_at(p) - m.r_at(100.0)) <= WORTH + 0.5);
+        // where the speed does matter it is still asked for: 0.45 at 30%, 0.24 at 100%
+        let loud = model();
+        assert!(loud.worthwhile_percent(300.0, TARGET, 0.0) >= 95.0);
+        assert_eq!(loud.worthwhile_percent(150.0, TARGET, 0.0), loud.needed_percent(150.0, TARGET, 0.0));
+    }
+
+    #[test]
+    fn a_long_hot_load_that_fans_cannot_cool_stays_quiet_until_it_is_near_the_limit() {
+        let m = Calibration {
+            t0: 33.0,
+            resistance: vec![(30, 0.345), (55, 0.335), (100, 0.32)],
+            fans: BTreeMap::new(),
+            made: String::new(),
+        };
+        let mut c = Controller::new(40.0);
+        // 140 W, 80 °C: warm, but nothing the fans can do much about
+        for _ in 0..600 {
+            c.step(&m, 80.0, 140.0, 1.0);
+        }
+        assert!(c.percent < 65.0, "{}", c.percent);
+        // two degrees from the panic temperature it goes for every degree
+        for _ in 0..60 {
+            c.step(&m, PANIC - 1.0, 140.0, 1.0);
+        }
+        assert_eq!(c.percent, 100.0);
     }
 }

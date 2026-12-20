@@ -130,7 +130,7 @@ fn tools() -> Value {
         tool("get_smart", "Smart cooling: whether the benchmark was made, whether it is running and how far, and what the fans are asked.", json!({}), &[]),
         tool(
             "start_benchmark",
-            "Starts the Smart cooling benchmark (about 5 minutes: it loads the processor fully and the fans change speed). Only when the player wants it. It stops by itself if the processor reaches 88 degrees.",
+            "Starts the Smart cooling benchmark (about 8 minutes: it loads the processor fully and the fans change speed). Only when the player wants it. It stops by itself if the processor reaches 88 degrees.",
             json!({}),
             &[]
         ),
