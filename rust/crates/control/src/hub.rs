@@ -19,6 +19,15 @@ use std::time::{Duration, Instant};
 /// How often the hardware is read.
 /// The version of the notice the player accepts (use at your own risk, no warranty). Raise it when the text changes, so that it is asked again.
 pub const TERMS_VERSION: u32 = 1;
+/// The notice: asked on the first start, and always in the small window that opens with the program. The page reads it from here too.
+pub const NOTICE: [&str; 4] = [
+    "Nordath Control reads your PC's sensors and can change fan speeds, lights, screen brightness and USB devices. Changing how hardware runs always carries some risk.",
+    "It is provided as it is, with no warranty of any kind, and you use it at your own risk.",
+    "To the fullest extent the law allows, Nordath and the people who make Nordath Control are not responsible for any damage, loss of data, hardware failure, lost warranty or other loss that comes from using it. That includes a bug, a wrong reading, or a setting chosen by you or by an assistant you connected through MCP.",
+    "It is not professional advice, and its maintenance insights are estimates from past readings. This notice does not take away any right that the law does not let you give up.",
+];
+/// The most fans the player can say are on a header (a splitter takes a handful).
+pub const MAX_FANS: u64 = 8;
 const TICK: Duration = Duration::from_millis(1500);
 /// How many readings are kept for the little graphs.
 const HISTORY: usize = 80;
@@ -300,6 +309,8 @@ pub struct Settings {
     pub rules: Vec<Rule>,
     /// Fans the player does not want to hear about (an empty header reads 0 RPM, and so does a fan that is out of the PC).
     pub ignored_fans: Vec<String>,
+    /// How many fans the player says are on a header (one when nothing is said): the benchmark cannot count them, and they add to the noise.
+    pub fan_counts: HashMap<String, u8>,
     /// The version of the notice (use at your own risk, no warranty) the player has accepted; 0 when none.
     pub terms: u32,
 }
@@ -327,7 +338,7 @@ impl Settings {
                    "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
                "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on,
                "rules": self.rules.iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
-               "ignoredFans": self.ignored_fans, "terms": self.terms})
+               "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "terms": self.terms})
     }
 
     /// Reads what `to_json` wrote; whatever does not make sense is left out, so an edited or old file never stops the program.
@@ -351,6 +362,13 @@ impl Settings {
         out.profile = v.get("profile").and_then(Value::as_str).map(str::to_string);
         out.calibration = v.get("calibration").and_then(Calibration::from_json);
         out.gpu_model = v.get("gpuModel").and_then(Calibration::from_json);
+        if let Some(counts) = v.get("fanCounts").and_then(Value::as_object) {
+            for (id, n) in counts {
+                if let Some(n) = n.as_u64().filter(|n| (1..=MAX_FANS).contains(n)) {
+                    out.fan_counts.insert(id.clone(), n as u8);
+                }
+            }
+        }
         out.terms = v.get("terms").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
         out.alerts_off = v.get("alertsOff").and_then(Value::as_bool).unwrap_or(false);
         out.autostart = v.get("autostart").and_then(Value::as_bool).unwrap_or(false);
@@ -456,6 +474,9 @@ pub struct SmartInfo {
     /// Degrees the model is off by, as learned while it runs.
     pub trim: f32,
     pub target: f32,
+    /// What the benchmark found of each fan header (its share of the cooling) and the lowest speed it lets the pump run at.
+    pub weights: Vec<(String, f32)>,
+    pub pump_floor: Option<u8>,
 }
 
 /// The benchmark as the page shows it while it runs.
@@ -608,6 +629,20 @@ fn smart_blocked(sensors: &[Sensor], fans: &[Fan]) -> Option<String> {
     None
 }
 
+/// Keeps what a finished benchmark found, or why it failed. A good one puts the fans on Smart: that is what it was for.
+fn finish_benchmark(s: &mut Shared, result: Result<Calibration, String>) {
+    match result {
+        Ok(cal) => {
+            s.settings.calibration = Some(cal);
+            s.smart.error = None;
+            s.dirty = true;
+            let _ = apply_profile_to(s, "smart");
+        }
+        Err(why) => s.smart.error = Some(why),
+    }
+    s.smart.controller = None;
+}
+
 /// Gives every fan the choices of a profile (built in, or the player's).
 fn apply_profile_to(s: &mut Shared, name: &str) -> Result<(), String> {
     if name == "smart" && s.settings.calibration.is_none() {
@@ -705,10 +740,14 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             let readings = (cpu_temp, cpu_power);
             let outcome = match readings {
                 (Some(t), Some(w)) => {
-                    let rpms: Vec<(String, Option<u32>)> = fans
+                    let rpms: Vec<smart::FanRead> = fans
                         .iter()
                         .filter(|f| f.controllable && f.zone != Zone::Gpu)
-                        .map(|f| (f.id.clone(), f.rpm))
+                        .map(|f| smart::FanRead {
+                            id: f.id.clone(),
+                            rpm: f.rpm,
+                            pump: f.pump,
+                        })
                         .collect();
                     s.smart.run.as_mut().map(|r| r.tick(dt, t, w, &rpms))
                 }
@@ -724,15 +763,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
                 Some(smart::Outcome::Done(result)) => {
                     s.smart.run = None;
                     s.smart.order = None;
-                    match result {
-                        Ok(cal) => {
-                            s.settings.calibration = Some(cal);
-                            s.smart.error = None;
-                            s.dirty = true;
-                        }
-                        Err(why) => s.smart.error = Some(why),
-                    }
-                    s.smart.controller = None;
+                    finish_benchmark(&mut s, result);
                 }
                 None => {}
             }
@@ -760,6 +791,23 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             }
         } else {
             s.smart.controller = None;
+        }
+        // the speed each header gets for that cooling: the quietest way to reach it, by what each header does and how many fans are on it
+        let mut header_speeds: HashMap<String, f32> = HashMap::new();
+        if let (Some(p), Some(cal)) = (smart_percent, s.settings.calibration.as_ref()) {
+            let headers: Vec<smart::Header> = fans
+                .iter()
+                .filter(|f| f.controllable && f.zone != Zone::Gpu && !f.pump)
+                .filter(|f| effective(&s.settings.fans, &fans, &sensors, &f.id).is_some_and(|st| st.mode == Mode::Smart))
+                .map(|f| smart::Header {
+                    id: f.id.clone(),
+                    floor: f.floor,
+                    count: s.settings.fan_counts.get(&f.id).copied().unwrap_or(1),
+                })
+                .collect();
+            for (h, speed) in headers.iter().zip(cal.allocate(&headers, p)) {
+                header_speeds.insert(h.id.clone(), speed);
+            }
         }
         // the graphics card's fans on Smart
         let gpu_smart = fans.iter().any(|f| {
@@ -812,18 +860,23 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
                 Some(p.clamp(fan.floor, 100))
             } else if let Some(order) = bench.as_ref().filter(|_| fan.zone != Zone::Gpu) {
                 // the benchmark sets the speeds of the case and cooler fans, the pump steady
-                Some(if fan.pump { smart::pump_speed() } else { order.fans }.clamp(fan.floor, 100))
+                let speed = match (&order.only, fan.pump) {
+                    (_, true) => order.pump,
+                    (Some(only), false) if *only != fan.id => smart::OTHERS_LOW,
+                    _ => order.fans,
+                };
+                Some(speed.clamp(fan.floor, 100))
             } else {
                 effective(&s.settings.fans, &fans, &sensors, &fan.id).and_then(|setting| {
                     if setting.mode == Mode::Smart && fan.zone == Zone::Gpu {
                         gpu_percent.map(|p| smart::quantize(p, fan.floor))
                     } else if setting.mode == Mode::Smart {
                         smart_percent.map(|p| {
-                            let q = smart::quantize(p, fan.floor);
                             if fan.pump {
-                                q.max(smart::PUMP_MIN)
+                                let floor = s.settings.calibration.as_ref().map_or(smart::PUMP_MIN, |c| c.pump_floor);
+                                smart::quantize(p, fan.floor).max(floor)
                             } else {
-                                q
+                                smart::quantize(header_speeds.get(&fan.id).copied().unwrap_or(p), fan.floor)
                             }
                         })
                     } else {
@@ -931,6 +984,13 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             percent: smart_percent.map(|p| p.round() as u8),
             trim: s.smart.controller.as_ref().map_or(0.0, |c| c.trim),
             target: smart::TARGET,
+            weights: s
+                .settings
+                .calibration
+                .as_ref()
+                .map(|c| c.weights.iter().map(|(id, w)| (id.clone(), *w)).collect())
+                .unwrap_or_default(),
+            pump_floor: s.settings.calibration.as_ref().map(|c| c.pump_floor),
         };
         s.snapshot.sensors = sensors;
         s.snapshot.fans = fans;
@@ -1277,6 +1337,30 @@ impl Hub {
             s.settings.lights.insert(id.to_string(), light);
             self.changed();
         }
+    }
+
+    /// How many fans the player says are on a header (one by default).
+    pub fn fan_count(&self, id: &str) -> u8 {
+        self.shared.lock().unwrap().settings.fan_counts.get(id).copied().unwrap_or(1)
+    }
+
+    /// Says how many fans are on a header: Smart counts them in the noise.
+    pub fn set_fan_count(&self, id: &str, count: u8) -> Result<(), String> {
+        if !(1..=MAX_FANS).contains(&(count as u64)) {
+            return Err(format!("A header takes between 1 and {MAX_FANS} fans."));
+        }
+        let mut s = self.shared.lock().unwrap();
+        if s.settings.fan_counts.get(id).copied().unwrap_or(1) == count {
+            return Ok(());
+        }
+        if count == 1 {
+            s.settings.fan_counts.remove(id);
+        } else {
+            s.settings.fan_counts.insert(id.to_string(), count);
+        }
+        drop(s);
+        self.changed();
+        Ok(())
     }
 
     pub fn ignored_fans(&self) -> Vec<String> {
@@ -1824,6 +1908,8 @@ mod tests {
                 resistance: vec![(30, 0.45), (55, 0.33), (100, 0.24)],
                 fans: Default::default(),
                 made: "2026-12-19".into(),
+                weights: Default::default(),
+                pump_floor: smart::PUMP_MIN,
             });
         }
     }
@@ -1919,6 +2005,8 @@ mod tests {
                 resistance: vec![(30, 0.4), (100, 0.2)],
                 fans: Default::default(),
                 made: "2026-12-19".into(),
+                weights: Default::default(),
+                pump_floor: smart::PUMP_MIN,
             }),
             ..Settings::default()
         };
@@ -2057,6 +2145,8 @@ mod tests {
                 resistance: vec![(30, 0.45), (100, 0.24)],
                 fans: Default::default(),
                 made: String::new(),
+                weights: Default::default(),
+                pump_floor: smart::PUMP_MIN,
             };
             cal.fans.insert("case".into(), vec![(25, 400), (100, 1900)]);
             s.settings.calibration = Some(cal);
@@ -2296,5 +2386,45 @@ mod tests {
             &json!({"followOn": true, "rules": [{"process": 5}, {"process": "a|b", "profile": "x"}], "scenes": {"x": 3}}),
         );
         assert!(!odd.follow_on && odd.rules.is_empty());
+    }
+
+    #[test]
+    fn a_good_benchmark_puts_the_fans_on_smart_and_a_bad_one_does_not() {
+        let rig = Rig::new(40.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        let mut applied = Applied::default();
+        step(&rig, &shared, &mut applied);
+        {
+            let mut s = shared.lock().unwrap();
+            assert_ne!(s.settings.profile.as_deref(), Some("smart"));
+            let cal = Calibration {
+                t0: 25.0,
+                resistance: vec![(30, 0.45), (55, 0.33), (100, 0.24)],
+                fans: Default::default(),
+                made: "today".into(),
+                weights: Default::default(),
+                pump_floor: smart::PUMP_MIN,
+            };
+            finish_benchmark(&mut s, Err("no".into()));
+            assert!(s.settings.calibration.is_none() && s.settings.profile.as_deref() != Some("smart"));
+            finish_benchmark(&mut s, Ok(cal));
+            assert!(s.settings.calibration.is_some() && s.smart.error.is_none());
+            assert_eq!(s.settings.profile.as_deref(), Some("smart"));
+            assert!(s.settings.fans.get("case").is_some_and(|f| f.mode == Mode::Smart));
+        }
+    }
+
+    #[test]
+    fn how_many_fans_are_on_a_header_is_kept_checked_and_read_back() {
+        let hub_settings = Settings {
+            fan_counts: HashMap::from([("a".to_string(), 3)]),
+            ..Settings::default()
+        };
+        let back = Settings::from_json(&hub_settings.to_json());
+        assert_eq!(back.fan_counts.get("a"), Some(&3));
+        // nonsense in the file is dropped
+        let odd = Settings::from_json(&json!({"fanCounts": {"a": 0, "b": 99, "c": "x", "d": 2}}));
+        assert_eq!(odd.fan_counts.len(), 1);
+        assert_eq!(odd.fan_counts.get("d"), Some(&2));
     }
 }

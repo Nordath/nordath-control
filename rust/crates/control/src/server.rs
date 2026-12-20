@@ -236,6 +236,7 @@ pub fn state_json(app: &App) -> Value {
                 "test": test_json(app.hub.fan_test(&f.id)),
                 "health": snap.health.get(&f.id).map(|h| h.key()),
                 "ignored": ignored.contains(&f.id),
+                "count": app.hub.fan_count(&f.id),
             })
         })
         .collect();
@@ -268,9 +269,11 @@ pub fn state_json(app: &App) -> Value {
             "trim": snap.smart.trim,
             "target": snap.smart.target,
             "seconds": crate::hardware::smart::total_seconds(),
+            "weights": snap.smart.weights.iter().map(|(id, w)| json!({"id": id, "share": w})).collect::<Vec<_>>(),
+            "pumpFloor": snap.smart.pump_floor,
         },
         "options": {"autostart": app.hub.options().0, "alerts": app.hub.options().1},
-        "terms": {"version": crate::hub::TERMS_VERSION, "accepted": app.hub.terms() == crate::hub::TERMS_VERSION},
+        "terms": {"version": crate::hub::TERMS_VERSION, "accepted": app.hub.terms() == crate::hub::TERMS_VERSION, "text": crate::hub::NOTICE},
         "upkeep": app.hub.upkeep().iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
         "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json())},
@@ -367,6 +370,22 @@ fn route(app: &App, req: &Request) -> Response {
                 }
                 (None, _) => Response::error(404, "No such fan."),
                 (_, None) => Response::error(400, "Say whether to ignore it."),
+            }
+        }
+        ("POST", "/api/fan/count") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let snap = app.hub.snapshot();
+            match (fan_of(&snap.fans, id), v.get("count").and_then(Value::as_u64)) {
+                (Some(f), Some(n)) if f.controllable && !f.pump && n <= u8::MAX as u64 => match app.hub.set_fan_count(id, n as u8) {
+                    Ok(()) => Response::ok(),
+                    Err(why) => Response::error(400, &why),
+                },
+                (Some(_), _) => Response::error(400, "Give how many fans this header drives."),
+                (None, _) => Response::error(404, "No such fan."),
             }
         }
         ("POST", "/api/fan/test") => {
@@ -1083,6 +1102,40 @@ mod tests {
         assert_eq!(state_of(&app)["fans"][0]["ignored"], false);
         assert_eq!(status(&app, post("/api/fan/ignore", r#"{"id":"nope","ignore":true}"#)), 404);
         assert_eq!(status(&app, post("/api/fan/ignore", &json!({"id": id}).to_string())), 400);
+    }
+
+    #[test]
+    fn how_many_fans_a_header_drives_can_be_said_and_is_checked() {
+        let app = app();
+        let st = state_of(&app);
+        let fan = st["fans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["controllable"] == true && f["pump"] == false)
+            .unwrap()
+            .clone();
+        let id = fan["id"].as_str().unwrap().to_string();
+        assert_eq!(fan["count"], 1);
+        let say = |n: u64| status(&app, post("/api/fan/count", &json!({"id": id, "count": n}).to_string()));
+        assert_eq!(say(3), 200);
+        let now = state_of(&app);
+        assert_eq!(
+            now["fans"].as_array().unwrap().iter().find(|f| f["id"] == id.as_str()).unwrap()["count"],
+            3
+        );
+        assert_eq!(say(0), 400);
+        assert_eq!(say(99), 400);
+        assert_eq!(say(1), 200);
+        assert_eq!(status(&app, post("/api/fan/count", r#"{"id":"nope","count":2}"#)), 404);
+        assert_eq!(status(&app, post("/api/fan/count", &json!({"id": id}).to_string())), 400);
+        let pump = st["fans"].as_array().unwrap().iter().find(|f| f["pump"] == true);
+        if let Some(p) = pump {
+            assert_eq!(
+                status(&app, post("/api/fan/count", &json!({"id": p["id"], "count": 2}).to_string())),
+                400
+            );
+        }
     }
 
     #[test]

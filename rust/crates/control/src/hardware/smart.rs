@@ -23,8 +23,16 @@ pub const WORTH: f32 = 3.0;
 pub const FULL_EFFORT_BELOW_PANIC: f32 = 2.0;
 /// The speeds the fans are read at.
 pub const MAP_STEPS: [u8; 6] = [25, 40, 55, 70, 85, 100];
-/// The pump never goes under this while the profile is on.
+/// The pump never goes under this while the profile is on, unless the benchmark showed that a slower pump costs next to nothing (see [`PUMP_LOW`]).
 pub const PUMP_MIN: u8 = 65;
+/// The slow speed the benchmark tries the pump at. When it costs under [`WORTH`] degrees at [`PUMP_REF_WATTS`], this becomes the pump's floor.
+pub const PUMP_LOW: u8 = 50;
+pub const PUMP_REF_WATTS: f32 = 100.0;
+/// While one fan header is tested on its own, the others are held here.
+pub const OTHERS_LOW: u8 = 30;
+/// A header is never run under this share of the speed the cooling asks for: the case's air matters to what the processor's cooler cannot see
+/// (the graphics card, the memory, the drives).
+pub const SHARE_MIN: f32 = 0.5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Calibration {
@@ -36,6 +44,11 @@ pub struct Calibration {
     pub fans: BTreeMap<String, Vec<(u8, u32)>>,
     /// When it was made (a date as text, for the page).
     pub made: String,
+    /// How much of the cooling each fan header does, from the benchmark's test of each on its own: `(fan id, share)`, the shares adding up to 1.
+    /// Empty when the PC has fewer than two headers with a fan.
+    pub weights: BTreeMap<String, f32>,
+    /// The lowest speed Smart asks of the pump.
+    pub pump_floor: u8,
 }
 
 impl Calibration {
@@ -105,6 +118,8 @@ impl Calibration {
             resistance: vec![(30, 0.14), (60, 0.10), (100, 0.08)],
             fans: BTreeMap::new(),
             made: String::new(),
+            weights: BTreeMap::new(),
+            pump_floor: PUMP_MIN,
         }
     }
 
@@ -179,6 +194,8 @@ impl Calibration {
             "resistance": self.resistance.iter().map(|(p, r)| serde_json::json!([p, r])).collect::<Vec<_>>(),
             "fans": self.fans.iter().map(|(id, pts)| (id.clone(), serde_json::json!(pts.iter().map(|(p, r)| serde_json::json!([p, r])).collect::<Vec<_>>()))).collect::<serde_json::Map<_, _>>(),
             "made": self.made,
+            "weights": self.weights,
+            "pumpFloor": self.pump_floor,
         })
     }
 
@@ -213,8 +230,31 @@ impl Calibration {
             resistance,
             fans,
             made: v.get("made").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+            weights: v
+                .get("weights")
+                .and_then(serde_json::Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(id, w)| Some((id.clone(), w.as_f64()? as f32)))
+                        .filter(|(_, w)| w.is_finite() && (0.0..=1.0).contains(w))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            pump_floor: v
+                .get("pumpFloor")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(PUMP_MIN, |p| p.clamp(PUMP_LOW as u64, 100) as u8),
         })
     }
+}
+
+/// What the benchmark measured besides the speed levels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extra {
+    /// Each fan header run alone at 100% (the others slow): `(fan id, °C, watts)`.
+    pub headers: Vec<(String, f32, f32)>,
+    /// The pump at [`PUMP_LOW`], the fans at the middle level: `(°C, watts, whether the pump read a speed)`.
+    pub pump: Option<(f32, f32, bool)>,
 }
 
 /// Makes the model from what the benchmark measured. `idle` and `loaded` are `(°C, watts)` taken at the same middle fan speed (the second pair of
@@ -225,6 +265,7 @@ pub fn fit(
     levels: &[(u8, f32, f32)],
     fans: BTreeMap<String, Vec<(u8, u32)>>,
     made: String,
+    extra: &Extra,
 ) -> Result<Calibration, String> {
     let (dt, dp) = (loaded.0 - idle.0, loaded.1 - idle.1);
     if dp < 20.0 {
@@ -264,12 +305,102 @@ pub fn fit(
     if resistance.iter().any(|(_, r)| *r <= 0.0) {
         return Err("The measurements did not make a usable model.".into());
     }
+    let raw = |percent: u8| levels.iter().find(|l| l.0 == percent).map(|(_, t, p)| (t - t0) / p);
+    // what each header does on its own, against all of them slow: the share of the gain from slow to fast that it brings
+    let mut weights = BTreeMap::new();
+    if let (Some(slow), true) = (raw(OTHERS_LOW), extra.headers.len() >= 2) {
+        let gains: Vec<(&String, f32)> = extra
+            .headers
+            .iter()
+            .filter(|(_, _, p)| *p >= 20.0)
+            .map(|(id, t, p)| (id, (slow - (t - t0) / p).max(0.0)))
+            .collect();
+        let total: f32 = gains.iter().map(|(_, g)| g).sum();
+        for (id, g) in &gains {
+            // readings too close to tell apart share the cooling equally
+            weights.insert((*id).clone(), if total < 0.004 { 1.0 / gains.len() as f32 } else { g / total });
+        }
+    }
+    // a slower pump that costs next to nothing (and still turned) may be run slower
+    let pump_floor = match (extra.pump, raw(55)) {
+        (Some((t, p, true)), Some(reference)) if p >= 20.0 && PUMP_REF_WATTS * ((t - t0) / p - reference) <= WORTH => PUMP_LOW,
+        _ => PUMP_MIN,
+    };
     Ok(Calibration {
         t0,
         resistance,
         fans,
         made,
+        weights,
+        pump_floor,
     })
+}
+
+/// A fan header that Smart drives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Header {
+    pub id: String,
+    pub floor: u8,
+    /// How many fans are on it (the player says: nothing can read it).
+    pub count: u8,
+}
+
+impl Calibration {
+    /// What one fan on `fan` costs in noise at `percent`, in arbitrary units: the sound power of a fan rises with the fifth power of its speed.
+    fn noise(&self, fan: &str, percent: f32) -> f32 {
+        let rpm = self.expected_rpm(fan, percent.round() as u8).unwrap_or(percent * 20.0).max(100.0);
+        (rpm / 1000.0).powi(5)
+    }
+
+    /// The speed of each header (in the order given) that gives the cooling `effective` asks for with the least noise. A header's speed counts in the cooling
+    /// by its share of it, and in the noise by the number of fans on it, so a header with many fans that does little stays slow and one that does the work
+    /// is raised first. A header the benchmark did not test is run at `effective`.
+    pub fn allocate(&self, headers: &[Header], effective: f32) -> Vec<f32> {
+        let effective = effective.clamp(0.0, 100.0);
+        let tested: Vec<usize> = (0..headers.len()).filter(|i| self.weights.contains_key(&headers[*i].id)).collect();
+        let mut out: Vec<f32> = headers.iter().map(|h| effective.max(h.floor as f32)).collect();
+        if tested.len() < 2 {
+            return out;
+        }
+        let sum: f32 = tested.iter().map(|i| self.weights[&headers[*i].id]).sum();
+        let share: Vec<f32> = tested
+            .iter()
+            .map(|i| {
+                if sum > 0.0 {
+                    self.weights[&headers[*i].id] / sum
+                } else {
+                    1.0 / tested.len() as f32
+                }
+            })
+            .collect();
+        let mut at: Vec<f32> = tested
+            .iter()
+            .map(|i| (effective * SHARE_MIN).max(headers[*i].floor as f32).min(100.0))
+            .collect();
+        let mut got: f32 = share.iter().zip(&at).map(|(w, f)| w * f).sum();
+        while got < effective - 0.01 {
+            let mut best: Option<(usize, f32, f32)> = None;
+            for (k, i) in tested.iter().enumerate() {
+                if at[k] >= 100.0 || share[k] < 0.02 {
+                    continue;
+                }
+                let next = (at[k] + 2.0).min(100.0);
+                let h = &headers[*i];
+                let cost = (self.noise(&h.id, next) - self.noise(&h.id, at[k])) * h.count.max(1) as f32;
+                let ratio = cost / (share[k] * (next - at[k]));
+                if best.is_none_or(|(_, r, _)| ratio < r) {
+                    best = Some((k, ratio, next));
+                }
+            }
+            let Some((k, _, next)) = best else { break };
+            got += share[k] * (next - at[k]);
+            at[k] = next;
+        }
+        for (k, i) in tested.iter().enumerate() {
+            out[*i] = at[k];
+        }
+        out
+    }
 }
 
 /// What a controller keeps the part under.
@@ -467,10 +598,22 @@ impl GpuCooling {
 /// What the benchmark wants of the hub right now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Order {
-    /// The speed of the cooling fans (the pump is held at [`pump_speed`]).
+    /// The speed of the cooling fans: all of them, or the one in `only`.
     pub fans: u8,
+    /// The speed of the pump.
+    pub pump: u8,
+    /// When set, only this fan header runs at `fans` and the others at [`OTHERS_LOW`].
+    pub only: Option<String>,
     /// Whether the processor is loaded.
     pub load: bool,
+}
+
+/// One reading of a fan, for the benchmark.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FanRead {
+    pub id: String,
+    pub rpm: Option<u32>,
+    pub pump: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +621,9 @@ enum Phase {
     IdleMid,
     Map(usize),
     LoadLevel(usize),
+    /// A fan header on its own (an index into the headers found by the map).
+    Header(usize),
+    Pump,
     Cooldown,
 }
 
@@ -506,9 +652,9 @@ const EXTRA_MAX: f32 = 12.0;
 /// A reading this hot ends the benchmark.
 pub const ABORT_AT: f32 = 88.0;
 
-/// How long the benchmark takes, for the page.
+/// How long the benchmark takes, for the page: the levels, a test for each of two fan headers and one for the pump.
 pub fn total_seconds() -> f32 {
-    IDLE_FOR + MAP_FOR * MAP_STEPS.len() as f32 + LEVEL_TYPICAL * LEVEL_ORDER.len() as f32 + COOLDOWN
+    IDLE_FOR + MAP_FOR * MAP_STEPS.len() as f32 + LEVEL_TYPICAL * (LEVEL_ORDER.len() + 3) as f32 + COOLDOWN
 }
 
 /// Where a temperature that is settling is heading, from three averages taken at equal intervals (each step a fixed fraction of the one before, which is
@@ -521,6 +667,7 @@ pub fn settled(a: f32, b: f32, c: f32) -> f32 {
     c + (d2 * d2 / (d1 - d2)).clamp(-EXTRA_MAX, EXTRA_MAX)
 }
 
+/// The pump's speed in every stage but its own.
 pub fn pump_speed() -> u8 {
     80
 }
@@ -537,6 +684,11 @@ pub struct Run {
     mid_loaded: Option<(f32, f32)>,
     levels: Vec<(u8, f32, f32)>,
     map: BTreeMap<String, Vec<(u8, u32)>>,
+    pumps: Vec<String>,
+    /// The fan headers that turn and are not the pump, once the map is known and when there are two or more.
+    headers: Vec<String>,
+    has_pump: bool,
+    extra: Extra,
     made: String,
 }
 
@@ -553,14 +705,16 @@ pub struct Progress {
     pub step_percent: u8,
 }
 
-/// The steps of the benchmark, as the page lists them (one per entry of `LEVEL_ORDER`, between the map and the cooldown).
-pub const STEPS: [&str; 7] = [
+/// The steps of the benchmark, as the page lists them.
+pub const STEPS: [&str; 9] = [
     "The PC at rest",
     "The fans' speeds",
     "Load, fans at 55%",
     "Load, fans at 100%",
     "Load, fans at 75%",
     "Load, fans at 30%",
+    "Each fan header on its own",
+    "The pump on its own",
     "Cooling down",
 ];
 
@@ -582,8 +736,19 @@ impl Run {
             mid_loaded: None,
             levels: Vec::new(),
             map: BTreeMap::new(),
+            pumps: Vec::new(),
+            headers: Vec::new(),
+            has_pump: false,
+            extra: Extra::default(),
             made,
         }
+    }
+
+    /// How long the stages still to come usually take, for the bar: what is known by now replaces what was assumed (two headers and a pump).
+    fn expected_total(&self) -> f32 {
+        let known = !self.map.is_empty();
+        let extra_stages = if known { self.headers.len() + self.has_pump as usize } else { 3 };
+        IDLE_FOR + MAP_FOR * MAP_STEPS.len() as f32 + LEVEL_TYPICAL * (LEVEL_ORDER.len() + extra_stages) as f32 + COOLDOWN
     }
 
     pub fn progress(&self) -> Progress {
@@ -591,16 +756,20 @@ impl Run {
             Phase::IdleMid => "Measuring the PC at rest".to_string(),
             Phase::Map(i) => format!("Reading the fans at {}%", MAP_STEPS[i]),
             Phase::LoadLevel(i) => format!("Loading the processor, fans at {}%", LEVEL_ORDER[i]),
+            Phase::Header(i) => format!("Loading the processor, fan header {} of {} on its own", i + 1, self.headers.len()),
+            Phase::Pump => format!("Loading the processor, pump at {PUMP_LOW}%"),
             Phase::Cooldown => "Cooling down".to_string(),
         };
         let step = match self.phase {
             Phase::IdleMid => 0,
             Phase::Map(_) => 1,
             Phase::LoadLevel(i) => 2 + i as u8,
-            Phase::Cooldown => 2 + LEVEL_ORDER.len() as u8,
+            Phase::Header(_) => 2 + LEVEL_ORDER.len() as u8,
+            Phase::Pump => 3 + LEVEL_ORDER.len() as u8,
+            Phase::Cooldown => 4 + LEVEL_ORDER.len() as u8,
         };
         Progress {
-            percent: ((self.elapsed / total_seconds()) * 100.0).min(99.0) as u8,
+            percent: ((self.elapsed / self.expected_total().max(self.elapsed + 1.0)) * 100.0).min(99.0) as u8,
             text,
             elapsed: self.elapsed,
             step,
@@ -611,6 +780,10 @@ impl Run {
     fn average(readings: &[(f32, f32)], from: f32) -> Option<f32> {
         let used: Vec<f32> = readings.iter().filter(|(t, _)| *t >= from).map(|(_, v)| *v).collect();
         (!used.is_empty()).then(|| used.iter().sum::<f32>() / used.len() as f32)
+    }
+
+    fn loaded(&self) -> bool {
+        matches!(self.phase, Phase::LoadLevel(_) | Phase::Header(_) | Phase::Pump)
     }
 
     /// The averages of the last three windows of a loaded level, and the power over the last one, once there are that many readings.
@@ -631,12 +804,20 @@ impl Run {
         ))
     }
 
-    fn speed(&self) -> u8 {
-        match self.phase {
-            Phase::IdleMid => 55,
-            Phase::Map(i) => MAP_STEPS[i],
-            Phase::LoadLevel(i) => LEVEL_ORDER[i],
-            Phase::Cooldown => 100,
+    fn order(&self) -> Order {
+        let (fans, only) = match self.phase {
+            Phase::IdleMid => (55, None),
+            Phase::Map(i) => (MAP_STEPS[i], None),
+            Phase::LoadLevel(i) => (LEVEL_ORDER[i], None),
+            Phase::Header(i) => (100, self.headers.get(i).cloned()),
+            Phase::Pump => (55, None),
+            Phase::Cooldown => (100, None),
+        };
+        Order {
+            fans,
+            pump: if self.phase == Phase::Pump { PUMP_LOW } else { pump_speed() },
+            only,
+            load: self.loaded(),
         }
     }
 
@@ -644,13 +825,24 @@ impl Run {
         match self.phase {
             Phase::IdleMid => IDLE_FOR,
             Phase::Map(_) => MAP_FOR,
-            Phase::LoadLevel(_) => LEVEL_MAX,
+            Phase::LoadLevel(_) | Phase::Header(_) | Phase::Pump => LEVEL_MAX,
             Phase::Cooldown => COOLDOWN,
         }
     }
 
-    /// One reading, `dt` seconds after the last: the processor's temperature and power, and the fans' speeds `(id, rpm)`.
-    pub fn tick(&mut self, dt: f32, temp: f32, watts: f32, fans: &[(String, Option<u32>)]) -> Outcome {
+    /// What comes after the loaded levels, or after a header: the next header, the pump if there is one, or the cooldown.
+    fn after_headers(&self, next_header: usize) -> Phase {
+        if next_header < self.headers.len() {
+            Phase::Header(next_header)
+        } else if self.has_pump {
+            Phase::Pump
+        } else {
+            Phase::Cooldown
+        }
+    }
+
+    /// One reading, `dt` seconds after the last: the processor's temperature and power, and the fans' speeds.
+    pub fn tick(&mut self, dt: f32, temp: f32, watts: f32, fans: &[FanRead]) -> Outcome {
         if temp >= ABORT_AT {
             return Outcome::Done(Err(format!("The processor reached {temp:.0} °C, so the benchmark was stopped.")));
         }
@@ -658,13 +850,15 @@ impl Run {
         self.at += dt;
         self.temps.push((self.at, temp));
         self.watts.push((self.at, watts));
-        for (id, rpm) in fans {
-            if let Some(rpm) = rpm {
-                self.rpm.entry(id.clone()).or_default().push((self.at, *rpm));
+        for f in fans {
+            if f.pump && !self.pumps.contains(&f.id) {
+                self.pumps.push(f.id.clone());
+            }
+            if let Some(rpm) = f.rpm {
+                self.rpm.entry(f.id.clone()).or_default().push((self.at, rpm));
             }
         }
-        let loaded = matches!(self.phase, Phase::LoadLevel(_));
-        let windows = if loaded { self.windows() } else { None };
+        let windows = if self.loaded() { self.windows() } else { None };
         let early = temp >= LEVEL_LIMIT && windows.is_some();
         let calm = windows.is_some_and(|(_, b, c, _)| (c - b).abs() < SETTLED);
         if self.at >= self.duration() || early || calm {
@@ -690,6 +884,16 @@ impl Run {
                     self.phase = if i + 1 < MAP_STEPS.len() {
                         Phase::Map(i + 1)
                     } else {
+                        // the headers that turn: a header with no fan on it reads nothing at any speed
+                        let turns = |id: &String| self.map.get(id).is_some_and(|pts| pts.iter().any(|(_, r)| *r > 0));
+                        self.has_pump = self.pumps.iter().any(turns);
+                        let found: Vec<String> = self
+                            .map
+                            .keys()
+                            .filter(|id| !self.pumps.contains(id) && turns(id))
+                            .cloned()
+                            .collect();
+                        self.headers = if found.len() >= 2 { found } else { Vec::new() };
                         Phase::LoadLevel(0)
                     };
                 }
@@ -703,8 +907,26 @@ impl Run {
                     self.phase = if i + 1 < LEVEL_ORDER.len() {
                         Phase::LoadLevel(i + 1)
                     } else {
-                        Phase::Cooldown
+                        self.after_headers(0)
                     };
+                }
+                Phase::Header(i) => {
+                    if let (Some(t), Some(p)) = (t, p) {
+                        self.extra.headers.push((self.headers[i].clone(), t, p));
+                    }
+                    self.phase = self.after_headers(i + 1);
+                }
+                Phase::Pump => {
+                    let turned = self.pumps.iter().any(|id| {
+                        self.rpm.get(id).is_some_and(|r| {
+                            let last: Vec<f32> = r.iter().filter(|(t, _)| *t >= from).map(|(_, v)| *v as f32).collect();
+                            !last.is_empty() && last.iter().sum::<f32>() / last.len() as f32 > 300.0
+                        })
+                    });
+                    if let (Some(t), Some(p)) = (t, p) {
+                        self.extra.pump = Some((t, p, turned));
+                    }
+                    self.phase = Phase::Cooldown;
                 }
                 Phase::Cooldown => {
                     let result = match (self.idle, self.mid_loaded) {
@@ -714,6 +936,7 @@ impl Run {
                             &self.levels,
                             std::mem::take(&mut self.map),
                             std::mem::take(&mut self.made),
+                            &self.extra,
                         ),
                         _ => Err("Not enough readings were taken.".into()),
                     };
@@ -725,17 +948,14 @@ impl Run {
             self.watts.clear();
             self.rpm.clear();
         }
-        Outcome::Running(Order {
-            fans: self.speed(),
-            load: matches!(self.phase, Phase::LoadLevel(_)),
-        })
+        Outcome::Running(self.order())
     }
 
     /// The order for the first moment, before any reading.
     pub fn first_order(&self) -> Order {
         Order {
-            fans: self.speed(),
             load: false,
+            ..self.order()
         }
     }
 }
@@ -772,6 +992,8 @@ mod tests {
             resistance: vec![(30, 0.45), (55, 0.33), (100, 0.24)],
             fans: BTreeMap::new(),
             made: String::new(),
+            weights: Default::default(),
+            pump_floor: PUMP_MIN,
         }
     }
 
@@ -924,7 +1146,7 @@ mod tests {
             (75, 25.0 + 110.0 * Plant::r(75.0), 110.0),
             (30, 25.0 + 110.0 * Plant::r(30.0), 110.0),
         ];
-        let c = fit(idle, loaded, &levels, BTreeMap::new(), "today".into()).unwrap();
+        let c = fit(idle, loaded, &levels, BTreeMap::new(), "today".into(), &Extra::default()).unwrap();
         assert!((c.t0 - 25.0).abs() < 0.1, "{}", c.t0);
         assert_eq!(c.resistance.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![30, 55, 75, 100]);
         for (p, r) in &c.resistance {
@@ -935,9 +1157,25 @@ mod tests {
     #[test]
     fn a_benchmark_that_measured_nothing_is_refused() {
         // the load did not raise the power
-        assert!(fit((40.0, 15.0), (44.0, 20.0), &[(55, 44.0, 20.0)], BTreeMap::new(), String::new()).is_err());
+        assert!(fit(
+            (40.0, 15.0),
+            (44.0, 20.0),
+            &[(55, 44.0, 20.0)],
+            BTreeMap::new(),
+            String::new(),
+            &Extra::default()
+        )
+        .is_err());
         // it did not get warmer
-        assert!(fit((40.0, 15.0), (39.0, 100.0), &[(55, 39.0, 100.0)], BTreeMap::new(), String::new()).is_err());
+        assert!(fit(
+            (40.0, 15.0),
+            (39.0, 100.0),
+            &[(55, 39.0, 100.0)],
+            BTreeMap::new(),
+            String::new(),
+            &Extra::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -950,7 +1188,7 @@ mod tests {
             (30, 25.0 + 110.0 * 0.6, 110.0),
             (100, 25.0 + 110.0 * 0.5, 110.0),
         ];
-        let c = fit(idle, loaded, &levels, BTreeMap::new(), String::new()).unwrap();
+        let c = fit(idle, loaded, &levels, BTreeMap::new(), String::new(), &Extra::default()).unwrap();
         assert!(c.resistance.windows(2).all(|w| w[0].1 > w[1].1));
     }
 
@@ -974,7 +1212,11 @@ mod tests {
         let mut plant = Plant { t: 30.0 };
         let mut run = Run::new("today".into());
         let mut order = run.first_order();
-        let fans = vec![("board-fan2".to_string(), Some(900u32))];
+        let fans = vec![FanRead {
+            id: "board-fan2".to_string(),
+            rpm: Some(900),
+            pump: false,
+        }];
         let mut seen_load = false;
         let mut result = None;
         for _ in 0..2000 {
@@ -1013,8 +1255,8 @@ mod tests {
             let _ = run.tick(1.0, 40.0, 15.0, &[]);
         }
         assert!(run.progress().percent > 10);
-        assert!(total_seconds() > 300.0 && total_seconds() < 700.0);
-        assert_eq!(STEPS.len(), 3 + LEVEL_ORDER.len());
+        assert!(total_seconds() > 600.0 && total_seconds() < 1000.0);
+        assert_eq!(STEPS.len(), 5 + LEVEL_ORDER.len());
     }
 
     /// A liquid-cooled processor: it answers at once, but the loop's water soaks heat for minutes, and a faster fan only helps once the water is warm.
@@ -1093,6 +1335,8 @@ mod tests {
             resistance: vec![(30, 0.345), (55, 0.335), (100, 0.32)],
             fans: BTreeMap::new(),
             made: String::new(),
+            weights: Default::default(),
+            pump_floor: PUMP_MIN,
         };
         // 140 W cannot be held at 75 °C at any speed, and full speed gains under 3.5 degrees over a slow fan
         assert_eq!(m.needed_percent(140.0, TARGET, 0.0), 100.0);
@@ -1112,6 +1356,8 @@ mod tests {
             resistance: vec![(30, 0.345), (55, 0.335), (100, 0.32)],
             fans: BTreeMap::new(),
             made: String::new(),
+            weights: Default::default(),
+            pump_floor: PUMP_MIN,
         };
         let mut c = Controller::new(40.0);
         // 140 W, 80 °C: warm, but nothing the fans can do much about
@@ -1124,5 +1370,203 @@ mod tests {
             c.step(&m, PANIC - 1.0, 140.0, 1.0);
         }
         assert_eq!(c.percent, 100.0);
+    }
+
+    /// A liquid cooler with two fan headers (the radiator's, which does most of the work, and a case fan) and a pump that matters or not.
+    struct Rig {
+        water: f32,
+        pump_matters: bool,
+    }
+
+    impl Rig {
+        const SHARE_A: f32 = 0.8;
+
+        fn speeds(order: &Order) -> (f32, f32) {
+            match &order.only {
+                Some(id) if id == "a" => (order.fans as f32, OTHERS_LOW as f32),
+                Some(_) => (OTHERS_LOW as f32, order.fans as f32),
+                None => (order.fans as f32, order.fans as f32),
+            }
+        }
+
+        fn step(&mut self, order: &Order, watts: f32) -> f32 {
+            let (a, b) = Rig::speeds(order);
+            let effective = Rig::SHARE_A * a + (1.0 - Rig::SHARE_A) * b;
+            let pump = if self.pump_matters {
+                0.0015 * (100.0 - order.pump as f32)
+            } else {
+                0.0
+            };
+            let rad = 0.16 - (effective - 30.0) * (0.10 / 70.0) + pump;
+            let steady = 25.0 + watts * rad;
+            self.water += (steady - self.water) * (1.0 - (-1.0f32 / 60.0).exp());
+            self.water + watts * 0.20
+        }
+    }
+
+    fn run_rig(pump_matters: bool) -> Calibration {
+        let mut rig = Rig { water: 28.0, pump_matters };
+        let mut run = Run::new("today".into());
+        let mut order = run.first_order();
+        for _ in 0..4000 {
+            let watts = if order.load { 120.0 } else { 15.0 };
+            let t = rig.step(&order, watts);
+            let (a, b) = Rig::speeds(&order);
+            let fans = [
+                FanRead {
+                    id: "a".into(),
+                    rpm: Some((a * 20.0) as u32),
+                    pump: false,
+                },
+                FanRead {
+                    id: "b".into(),
+                    rpm: Some((b * 15.0) as u32),
+                    pump: false,
+                },
+                FanRead {
+                    id: "empty".into(),
+                    rpm: Some(0),
+                    pump: false,
+                },
+                FanRead {
+                    id: "pump".into(),
+                    rpm: Some(order.pump as u32 * 30),
+                    pump: true,
+                },
+            ];
+            match run.tick(1.0, t, watts, &fans) {
+                Outcome::Running(o) => order = o,
+                Outcome::Done(r) => return r.expect("a model"),
+            }
+        }
+        panic!("the benchmark did not end");
+    }
+
+    #[test]
+    fn the_benchmark_tests_each_header_on_its_own_and_gives_the_cooling_share_of_each() {
+        let c = run_rig(false);
+        assert_eq!(c.weights.len(), 2, "{:?}", c.weights);
+        assert!(!c.weights.contains_key("empty") && !c.weights.contains_key("pump"));
+        let a = c.weights["a"];
+        assert!((a - Rig::SHARE_A).abs() < 0.1, "{a}");
+        assert!((c.weights["a"] + c.weights["b"] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_pump_that_costs_nothing_at_a_lower_speed_is_allowed_lower_and_one_that_matters_is_not() {
+        assert_eq!(run_rig(false).pump_floor, PUMP_LOW);
+        assert_eq!(run_rig(true).pump_floor, PUMP_MIN);
+    }
+
+    #[test]
+    fn the_benchmark_skips_the_header_tests_when_there_is_one_header_or_none_turns() {
+        let mut run = Run::new(String::new());
+        let fans = [
+            FanRead {
+                id: "a".into(),
+                rpm: Some(900),
+                pump: false,
+            },
+            FanRead {
+                id: "p".into(),
+                rpm: Some(2000),
+                pump: true,
+            },
+        ];
+        let mut seen_only = false;
+        for _ in 0..3000 {
+            match run.tick(1.0, 50.0, 100.0, &fans) {
+                Outcome::Running(o) => seen_only |= o.only.is_some(),
+                Outcome::Done(_) => break,
+            }
+        }
+        assert!(!seen_only);
+    }
+
+    fn two_headers() -> (Calibration, Vec<Header>) {
+        let mut m = model();
+        m.fans.insert("a".into(), vec![(25, 500), (100, 2000)]);
+        m.fans.insert("b".into(), vec![(25, 500), (100, 2000)]);
+        m.weights.insert("a".into(), 0.8);
+        m.weights.insert("b".into(), 0.2);
+        let header = |id: &str, count: u8| Header {
+            id: id.into(),
+            floor: 20,
+            count,
+        };
+        (m, vec![header("a", 1), header("b", 1)])
+    }
+
+    #[test]
+    fn the_header_that_does_the_work_is_raised_first_and_the_other_stays_slow() {
+        let (m, h) = two_headers();
+        let s = m.allocate(&h, 60.0);
+        assert!(s[0] > s[1] + 10.0, "{s:?}");
+        // the cooling asked for is met
+        assert!(0.8 * s[0] + 0.2 * s[1] >= 59.0, "{s:?}");
+        // the other is not stopped: its air still matters to the rest of the case
+        assert!(s[1] >= 29.9, "{s:?}");
+        // at full speed both are at full speed
+        assert_eq!(m.allocate(&h, 100.0), vec![100.0, 100.0]);
+    }
+
+    #[test]
+    fn many_fans_on_a_header_make_it_the_one_to_keep_slow() {
+        let (m, mut h) = two_headers();
+        let one = m.allocate(&h, 60.0);
+        h[0].count = 6;
+        let six = m.allocate(&h, 60.0);
+        assert!(six[0] < one[0], "{one:?} against {six:?}");
+        assert!(six[1] > one[1]);
+        // the cooling is still met
+        assert!(0.8 * six[0] + 0.2 * six[1] >= 59.0, "{six:?}");
+    }
+
+    #[test]
+    fn without_a_header_test_every_header_gets_the_same_speed() {
+        let mut m = model();
+        m.fans.insert("a".into(), vec![(25, 500), (100, 2000)]);
+        let h = vec![
+            Header {
+                id: "a".into(),
+                floor: 20,
+                count: 1,
+            },
+            Header {
+                id: "z".into(),
+                floor: 20,
+                count: 3,
+            },
+        ];
+        assert_eq!(m.allocate(&h, 45.0), vec![45.0, 45.0]);
+        // and never under a header's floor
+        assert_eq!(
+            m.allocate(
+                &[Header {
+                    id: "a".into(),
+                    floor: 30,
+                    count: 1
+                }],
+                10.0
+            ),
+            vec![30.0]
+        );
+    }
+
+    #[test]
+    fn the_shares_and_the_pump_floor_survive_the_file_and_an_old_file_gets_the_defaults() {
+        let (mut m, _) = two_headers();
+        m.pump_floor = PUMP_LOW;
+        assert_eq!(Calibration::from_json(&m.to_json()), Some(m.clone()));
+        let old = Calibration::from_json(&serde_json::json!({"t0": 25, "resistance": [[30, 0.4], [100, 0.2]]})).unwrap();
+        assert!(old.weights.is_empty());
+        assert_eq!(old.pump_floor, PUMP_MIN);
+        // a share that makes no sense is dropped
+        let bad = Calibration::from_json(
+            &serde_json::json!({"t0": 25, "resistance": [[30, 0.4], [100, 0.2]], "weights": {"a": 7, "b": 0.5}, "pumpFloor": 3}),
+        )
+        .unwrap();
+        assert_eq!(bad.weights.len(), 1);
+        assert_eq!(bad.pump_floor, PUMP_LOW);
     }
 }

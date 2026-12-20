@@ -37,7 +37,7 @@ const ICONS = {
   "check": "<path d=\"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5\" /><path d=\"M3.22 13H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27\" />",
   "mcp": "<path d=\"M12 8V4H8\" /><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\" /><path d=\"M2 14h2\" /><path d=\"M20 14h2\" /><path d=\"M15 13v2\" /><path d=\"M9 13v2\" />",
   "locate": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"22\" x2=\"18\" y1=\"12\" y2=\"12\" /><line x1=\"6\" x2=\"2\" y1=\"12\" y2=\"12\" /><line x1=\"12\" x2=\"12\" y1=\"6\" y2=\"2\" /><line x1=\"12\" x2=\"12\" y1=\"22\" y2=\"18\" />",
-  "star": "<path d=\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.12 2.12 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.12 2.12 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.12 2.12 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.12 2.12 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.12 2.12 0 0 0 1.597-1.16z\" />",
+  "northstar": "<path d=\"M12 2l1.7 7.3L20 12l-6.3 2.7L12 22l-1.7-7.3L4 12l6.3-2.7z\" />",
   "ignore": "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.8 10.8 0 0 1-1.444 2.49\" /><path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\" /><path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\" /><path d=\"m2 2 20 20\" />",
   "watch": "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\" /><circle cx=\"12\" cy=\"12\" r=\"3\" />",
   "tune": "<path d=\"M10 5H3\" /><path d=\"M12 19H3\" /><path d=\"M14 3v4\" /><path d=\"M16 17v4\" /><path d=\"M21 12h-9\" /><path d=\"M21 19h-5\" /><path d=\"M21 5h-7\" /><path d=\"M8 10v4\" /><path d=\"M8 12H3\" />"
@@ -54,6 +54,7 @@ const PAGES = [
   { id: 'fans', label: 'Fans', group: 'Control', sub: 'Profiles, curves and the benchmark behind Smart cooling.' },
   { id: 'lighting', label: 'Lighting', sub: 'Click a light to change its colour and its effect.' },
   { id: 'usb', label: 'USB devices', sub: 'Switch a device off and no application can read it. A controller keeps its power and its lights.' },
+  { id: 'screens', label: 'Screens', sub: 'The brightness of the screens that accept it over their cable.' },
   { id: 'processor', label: 'Processor', group: 'Hardware' },
   { id: 'graphics', label: 'Graphics card' },
   { id: 'memory', label: 'Memory' },
@@ -61,6 +62,7 @@ const PAGES = [
   { id: 'network', label: 'Network' },
   { id: 'board', label: 'Motherboard', sub: 'Temperatures, voltages and the power the PC draws.' },
   { id: 'settings', label: 'Settings', group: 'App', sub: 'How Nordath Control starts, when it warns you, and which fan profile goes with which program.' },
+  { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter than it used to be at the same load?' },
   { id: 'check', label: 'Self-check', sub: 'What works on this PC, what does not, and what to do about it.' },
   { id: 'mcp', label: 'MCP', sub: 'Let an AI assistant read your sensors and drive your fans and lights.' },
 ];
@@ -325,7 +327,7 @@ function profileBar() {
     };
     renderOverlay();
   };
-  const star = () => icon('star', 'star');
+  const star = () => icon('northstar', 'star');
   const chip = (key, name, own) => {
     const on = !running && p.current === key;
     if (key === 'smart') {
@@ -354,23 +356,20 @@ function smartCard() {
   const S = state.smart;
   if (!state.fans.some((f) => f.controllable && f.zone !== 'gpu')) return null;
   const status = h('p', { class: 'smartline' });
-  const bar = h('div', { class: 'progress' }, h('i'));
   const actions = h('div', { class: 'field' });
-  const card = h('div', { class: 'card smart' }, h('div', { class: 'name' }, 'Smart cooling'), status, bar, actions);
+  const card = h('div', { class: 'card smart' }, h('div', { class: 'name' }, 'Smart cooling'), status, actions);
   const mins = Math.round(S.seconds / 60);
   if (S.running) {
     actions.append(h('button', { class: 'btn', onclick: () => { benchHidden = false; renderOverlay(); } }, 'Show the details'), h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'cancel' }) }, 'Stop the benchmark'));
   } else {
-    bar.style.display = 'none';
-    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { if (confirm(`The benchmark takes about ${mins} minutes. It loads the processor completely for a few minutes and the fans change speed, so close other heavy programs and do not use the PC meanwhile. Start it?`)) api('/api/smart', { action: 'start' }); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
+    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { if (confirm(`The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile. Start it?`)) api('/api/smart', { action: 'start' }); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
     actions.append(run);
     if (S.made) actions.append(h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'forget' }) }, 'Forget it'));
   }
   const update = () => {
     const s = state.smart;
     if (s.running) {
-      status.textContent = `${s.running.text}... ${s.running.percent}%`;
-      bar.firstChild.style.setProperty('width', s.running.percent + '%');
+      status.textContent = s.running.text + '...';
       return;
     }
     const lines = [];
@@ -379,6 +378,9 @@ function smartCard() {
     else if (!s.made) lines.push(`Smart mode keeps the PC as quiet as it can be while the processor stays under ${s.target}°C. It first needs a ${mins}-minute benchmark that measures how this PC's cooling behaves.`);
     else {
       lines.push(`Benchmark made on ${s.made}. The fans on Smart follow the processor's power, not its temperature, so a short burst of work does not make them howl, and they slow down only after the processor has been calm for a while.`);
+      const named = (id) => (state.fans.find((f) => f.id === id) || { name: id }).name;
+      if (s.weights.length) lines.push('The benchmark tried each fan header on its own. Share of the cooling: ' + s.weights.map((w) => `${named(w.id)} ${Math.round(w.share * 100)}%`).join(', ') + ". Smart keeps the headers that do little slower; say how many fans are on each in its settings, since that adds to the noise and cannot be read.");
+      if (s.pumpFloor != null) lines.push(`The pump is asked ${s.pumpFloor}% at the least` + (s.pumpFloor < 65 ? ': a slower pump cost next to nothing in the benchmark.' : '.'));
       if (s.percent != null) lines.push(`Asking ${s.percent}% of the case and cooler fans now` + (Math.abs(s.trim) >= 0.5 ? ` (the model is correcting itself by ${s.trim.toFixed(1)}°C).` : '.'));
       if (state.fans.some((f) => f.zone === 'gpu' && f.setting.mode === 'smart')) lines.push(s.gpuPercent != null ? `The graphics card's fans: ${s.gpuPercent}%.` : "The graphics card's fans are left to the card while it is cool.");
     }
@@ -750,6 +752,12 @@ function fanCard(fan) {
     const leaderOfOthers = state.fans.some((f) => f.setting.follow === fan.id);
     if (others.length && !leaderOfOthers) body.append(h('div', { class: 'field' }, h('label', null, 'Use'), copy));
     if (leaderOfOthers) body.append(h('p', { class: 'note' }, 'Other fans copy this one: ' + state.fans.filter((f) => f.setting.follow === fan.id).map((f) => f.name).join(', ') + '.'));
+    if (!fan.pump && fan.zone !== 'gpu') {
+      const count = h('select', { 'aria-label': 'Fans on this header' }, [1, 2, 3, 4, 5, 6, 7, 8].map((n) => h('option', { value: n, selected: n === fan.count }, String(n))));
+      count.addEventListener('change', () => api('/api/fan/count', { id: fan.id, count: +count.value }));
+      body.append(h('div', { class: 'field' }, h('label', null, 'Fans on this header'), count),
+        h('p', { class: 'note' }, 'Nordath Control cannot count them: a splitter reads as one fan. Smart adds each one to the noise, so a header with several fans that does little of the cooling is kept slower.'));
+    }
     if (setting.follow) {
       const leader = state.fans.find((f) => f.id === setting.follow);
       body.append(h('p', null, `This fan does what ${leader ? leader.name : 'the other fan'} does, but never goes under its own minimum of ${fan.floor}%.`));
@@ -766,7 +774,7 @@ function fanCard(fan) {
       body.append(h('p', null, state.smart.made
         ? "Nordath Control sets this fan as quietly as the processor's power allows (benchmark of " + state.smart.made + '). A short burst of work does not raise it.'
         : 'Run the benchmark on the Fans page first: until then the device runs this fan on its own curve.'));
-      if (fan.pump) body.append(h('p', null, 'A pump never goes under ' + Math.max(fan.floor, 65) + '%.'));
+      if (fan.pump) body.append(h('p', null, 'A pump never goes under ' + Math.max(fan.floor, state.smart.pumpFloor || 65) + '%.'));
     }
     if (setting.mode === 'fixed') {
       const v = h('span', { class: 'value' }, setting.fixed + '%');
@@ -987,7 +995,6 @@ function lightingPage(root) {
   for (const d of devices)
     root.append(h('section', { class: 'section' }, h('h2', null, d), h('div', { class: 'lights' }, state.lights.filter((x) => x.device === d).map(lightTile))));
   if (state.lights.length && state.sensors.some((s) => s.kind === 'temp')) root.append(followSection());
-  if (state.monitors.length) root.append(screensSection());
   if (state.notes.length)
     root.append(h('section', { class: 'section' }, h('h2', null, 'Seen, but not driven'), h('ul', { class: 'bullets' }, state.notes.map((n) => h('li', null, n)))));
   return () => {};
@@ -1032,6 +1039,12 @@ function followSection() {
 }
 
 // the brightness of the screens that answer on their cable (DDC/CI)
+function screensPage(root) {
+  if (!state.monitors.length) root.append(emptyCard('No screens', 'No screen that accepts its brightness over its cable (DDC/CI) was found.'));
+  else root.append(screensSection());
+  return () => {};
+}
+
 function screensSection() {
   const rows = state.monitors.map((m) => {
     const v = h('span', { class: 'value' }, m.percent + '%');
@@ -1040,7 +1053,20 @@ function screensSection() {
     r.addEventListener('input', () => { v.textContent = r.value + '%'; send(); });
     return h('div', { class: 'field' }, h('label', null, m.name), r, v);
   });
-  return h('section', { class: 'section' }, h('h2', null, 'Screens'), h('p', { class: 'note' }, 'The brightness of the screens that accept it over their cable.'), rows);
+  return h('section', { class: 'section' }, h('h2', null, 'Brightness'), h('p', { class: 'note' }, 'The brightness of the screens that accept it over their cable.'), rows);
+}
+
+// ---------- maintenance: is a part hotter than it used to be at the same load
+function maintenancePage(root) {
+  const mark = { ok: '✓', warn: '!', fail: '✕' };
+  const word = { learning: 'Learning', steady: 'Steady', cooler: 'Cooler', hotter: 'Hotter', 'much-hotter': 'Much hotter' };
+  const tone = { learning: 'ok', steady: 'ok', cooler: 'ok', hotter: 'warn', 'much-hotter': 'fail' };
+  root.append(h('section', { class: 'section' }, h('h2', null, 'Maintenance'),
+    h('p', { class: 'note' }, 'Is a part hotter than it used to be at the same load? Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
+  for (const i of state.upkeep)
+    root.append(h('div', { class: 'dev roomy check ' + tone[i.verdict] }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, i.verdict === 'learning' ? '·' : mark[tone[i.verdict]]),
+      h('div', { class: 'meta' }, h('div', { class: 'n' }, `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
+  return () => {};
 }
 
 // ---------- self-check
@@ -1051,13 +1077,6 @@ function checkPage(root) {
   root.append(h('div', { class: 'card checksum ' + c.worst }, h('div', { class: 'name' }, summary)));
   for (const i of c.items)
     root.append(h('div', { class: 'dev roomy check ' + i.status }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, mark[i.status]), h('div', { class: 'meta' }, h('div', { class: 'n' }, i.title), h('div', { class: 's' }, i.detail))));
-  const word = { learning: 'Learning', steady: 'Steady', cooler: 'Cooler', hotter: 'Hotter', 'much-hotter': 'Much hotter' };
-  const tone = { learning: 'ok', steady: 'ok', cooler: 'ok', hotter: 'warn', 'much-hotter': 'fail' };
-  root.append(h('section', { class: 'section' }, h('h2', null, 'Maintenance'),
-    h('p', { class: 'note' }, 'Is a part hotter than it used to be at the same load? Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
-  for (const i of state.upkeep)
-    root.append(h('div', { class: 'dev roomy check ' + tone[i.verdict] }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, i.verdict === 'learning' ? '·' : mark[tone[i.verdict]]),
-      h('div', { class: 'meta' }, h('div', { class: 'n' }, `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
   return () => {};
 }
 
@@ -1103,14 +1122,6 @@ function mcpPage(root) {
 }
 
 // ---------- settings
-// The notice (raise TERMS_VERSION in hub.rs when this text changes, so that it is asked again)
-const NOTICE = [
-  "Nordath Control reads your PC's sensors and can change fan speeds, lights, screen brightness and USB devices. Changing how hardware runs always carries some risk.",
-  'It is provided as it is, with no warranty of any kind, and you use it at your own risk.',
-  'To the fullest extent the law allows, Nordath and the people who make Nordath Control are not responsible for any damage, loss of data, hardware failure, lost warranty or other loss that comes from using it. That includes a bug, a wrong reading, or a setting chosen by you or by an assistant you connected through MCP.',
-  'It is not professional advice, and its maintenance insights are estimates from past readings. This notice does not take away any right that the law does not let you give up.',
-];
-
 function settingsPage(root) {
   const o = state.options;
   const row = (title, text, on, key) => {
@@ -1125,7 +1136,6 @@ function settingsPage(root) {
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Updates'),
       h('div', { class: 's' }, `You have version ${state.version}. Nordath Control looks at the releases only when you ask; nothing is downloaded or installed by itself.`)),
     h('button', { class: 'btn', onclick: () => api('/api/update/check') }, 'Check for updates')));
-  root.append(h('section', { class: 'section' }, h('h2', null, 'Notice'), ...NOTICE.map((t) => h('p', { class: 'note' }, t))));
   const names = [...state.profiles.builtin.filter((b) => b.key !== 'smart' || state.smart.made).map((b) => [b.key, b.name]), ...state.profiles.own.map((n) => [n, n])];
   const nameOf = (k) => (names.find((n) => n[0] === k) || [k, k])[1];
   const list = state.rules.map((r) => h('div', { class: 'dev roomy' }, h('div', { class: 'meta' }, h('div', { class: 'n' }, r.process), h('div', { class: 's' }, 'Fan profile: ' + nameOf(r.profile))),
@@ -1244,7 +1254,7 @@ function renderOverlay() {
     box = h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control has quit'), h('p', null, 'You can close this window. Start Nordath Control again to bring it back.'));
     sig = 'gone';
   } else if (state && state.terms && !state.terms.accepted) {
-    box = h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true' }, h('h3', null, 'Before you start'), ...NOTICE.map((t) => h('p', null, t)),
+    box = h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true' }, h('h3', null, 'Before you start'), ...state.terms.text.map((t) => h('p', null, t)),
       h('div', { class: 'buttons' }, h('button', { class: 'btn primary', onclick: () => api('/api/terms', { version: state.terms.version }) }, 'I understand and accept')));
     sig = 'terms';
   } else if (state && state.smart.running && !benchHidden) {
@@ -1290,10 +1300,12 @@ function signature() {
     case 'fans': return S.profiles.current + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + S.fans.map((f) => f.id).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
-    case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.monitors.map((m) => m.id).join() + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
+    case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
     case 'mcp': return S.mcp.enabled + S.mcp.key;
     case 'settings': return JSON.stringify(S.options) + JSON.stringify(S.rules) + S.profiles.own.join();
     case 'check': return JSON.stringify(S.check);
+    case 'maintenance': return JSON.stringify(S.upkeep);
+    case 'screens': return S.monitors.map((m) => m.id).join();
     default: return JSON.stringify(S.usb.devices) + usbTab + S.usb.loaded;
   }
 }
@@ -1313,7 +1325,7 @@ function render(force) {
     root.replaceChildren();
     const box = h('div', { class: 'wrap' });
     root.append(box);
-    const build = { dashboard, fans: fansPage, processor: processorPage, graphics: graphicsPage, memory: memoryPage, storage: storagePage, network: networkPage, board: boardPage, lighting: lightingPage, usb: usbPage, settings: settingsPage, check: checkPage, mcp: mcpPage }[page];
+    const build = { dashboard, fans: fansPage, processor: processorPage, graphics: graphicsPage, memory: memoryPage, storage: storagePage, network: networkPage, board: boardPage, lighting: lightingPage, usb: usbPage, screens: screensPage, settings: settingsPage, maintenance: maintenancePage, check: checkPage, mcp: mcpPage }[page];
     mounted = { page, sig, update: build(box) };
     $('main').scrollTop = keep;
   }

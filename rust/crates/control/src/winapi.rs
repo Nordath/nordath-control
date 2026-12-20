@@ -206,7 +206,7 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDeviceCaps,
         GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetMapMode, SetTextColor, SetViewportExtEx,
-        SetWindowExtEx, SetWindowRgn, DT_LEFT, DT_SINGLELINE, DT_VCENTER, LOGPIXELSY, MM_ISOTROPIC, NULL_PEN, PAINTSTRUCT,
+        SetWindowExtEx, SetWindowRgn, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, LOGPIXELSY, MM_ISOTROPIC, NULL_PEN, PAINTSTRUCT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
@@ -351,8 +351,9 @@ mod imp {
     static LAUNCHER: AtomicIsize = AtomicIsize::new(0);
     static LAUNCHER_URL: Mutex<String> = Mutex::new(String::new());
     static LAUNCHER_HOT: AtomicU32 = AtomicU32::new(0);
-    const WIN_W: i32 = 400;
-    const WIN_H: i32 = 150;
+    const WIN_W: i32 = 440;
+    // the address on top, then the notice of use (always shown: it is the same text as the one asked on the first start)
+    const WIN_H: i32 = 430;
     // the palette of web/app.css (warm stone, one accent), for what is drawn here and not by the page
     const BACK: u32 = rgb(0x13, 0x13, 0x12);
     const SIDE: u32 = rgb(0x0E, 0x0E, 0x0D);
@@ -376,7 +377,18 @@ mod imp {
         url.split('?').next().unwrap_or("").trim_end_matches('/').to_string()
     }
 
-    unsafe fn text(dc: windows_sys::Win32::Graphics::Gdi::HDC, s: &str, size: i32, weight: i32, underline: bool, colour: u32, mut r: RECT) {
+    unsafe fn text(dc: windows_sys::Win32::Graphics::Gdi::HDC, s: &str, size: i32, weight: i32, underline: bool, colour: u32, r: RECT) {
+        draw(dc, s, (size, weight, underline, colour), r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    }
+
+    /// Text that wraps inside `r`; a blank line separates paragraphs.
+    unsafe fn paragraphs(dc: windows_sys::Win32::Graphics::Gdi::HDC, s: &str, size: i32, colour: u32, r: RECT) {
+        draw(dc, s, (size, 400, false, colour), r, DT_WORDBREAK | DT_LEFT);
+    }
+
+    /// `face` is the size (in the window's own grid), the weight, whether it is underlined and the colour.
+    unsafe fn draw(dc: windows_sys::Win32::Graphics::Gdi::HDC, s: &str, face: (i32, i32, bool, u32), mut r: RECT, flags: u32) {
+        let (size, weight, underline, colour) = face;
         let font = CreateFontW(
             -size,
             0,
@@ -396,7 +408,7 @@ mod imp {
         let old = SelectObject(dc, font);
         SetBkMode(dc, 1);
         SetTextColor(dc, colour);
-        DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+        DrawTextW(dc, wide(s).as_ptr(), -1, &mut r, flags);
         SelectObject(dc, old);
         DeleteObject(font);
     }
@@ -471,6 +483,45 @@ mod imp {
                         top: 108,
                         right: WIN_W - 24,
                         bottom: 134,
+                    },
+                );
+                // the notice of use, always there
+                let line = CreateSolidBrush(LINE);
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: 24,
+                        top: 140,
+                        right: WIN_W - 24,
+                        bottom: 141,
+                    },
+                    line,
+                );
+                DeleteObject(line);
+                text(
+                    dc,
+                    "Notice of use",
+                    13,
+                    600,
+                    false,
+                    WHITE,
+                    RECT {
+                        left: 24,
+                        top: 150,
+                        right: WIN_W - 24,
+                        bottom: 172,
+                    },
+                );
+                paragraphs(
+                    dc,
+                    &crate::hub::NOTICE.join("\n\n"),
+                    11,
+                    SOFT,
+                    RECT {
+                        left: 24,
+                        top: 176,
+                        right: WIN_W - 24,
+                        bottom: WIN_H - 10,
                     },
                 );
                 EndPaint(hwnd, &ps);
