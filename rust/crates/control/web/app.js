@@ -36,6 +36,8 @@ const ICONS = {
   "settings": "<path d=\"M10 5H3\" /><path d=\"M12 19H3\" /><path d=\"M14 3v4\" /><path d=\"M16 17v4\" /><path d=\"M21 12h-9\" /><path d=\"M21 19h-5\" /><path d=\"M21 5h-7\" /><path d=\"M8 10v4\" /><path d=\"M8 12H3\" />",
   "check": "<path d=\"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5\" /><path d=\"M3.22 13H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27\" />",
   "mcp": "<path d=\"M12 8V4H8\" /><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\" /><path d=\"M2 14h2\" /><path d=\"M20 14h2\" /><path d=\"M15 13v2\" /><path d=\"M9 13v2\" />",
+  "screens": "<rect width=\"20\" height=\"14\" x=\"2\" y=\"3\" rx=\"2\" /><line x1=\"8\" x2=\"16\" y1=\"21\" y2=\"21\" /><line x1=\"12\" x2=\"12\" y1=\"17\" y2=\"21\" />",
+  "maintenance": "<path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\" />",
   "locate": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"22\" x2=\"18\" y1=\"12\" y2=\"12\" /><line x1=\"6\" x2=\"2\" y1=\"12\" y2=\"12\" /><line x1=\"12\" x2=\"12\" y1=\"6\" y2=\"2\" /><line x1=\"12\" x2=\"12\" y1=\"22\" y2=\"18\" />",
   "northstar": "<path d=\"M12 2l1.7 7.3L20 12l-6.3 2.7L12 22l-1.7-7.3L4 12l6.3-2.7z\" />",
   "ignore": "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.8 10.8 0 0 1-1.444 2.49\" /><path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\" /><path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\" /><path d=\"m2 2 20 20\" />",
@@ -76,6 +78,8 @@ let local = null; // a dialog of the page itself: { title, text, buttons: [{labe
 let panel = null; // the pop-up in the middle of the screen: { id, box, content: { el, refresh } }
 let gone = false; // Nordath Control was told to quit from this page
 let lost = false; // Nordath Control does not answer
+let instance = null; // which run of the program the page is talking to: a new one means it was restarted (an update)
+let updating = false; // an update was seen installing
 
 async function api(path, body) {
   try {
@@ -1337,9 +1341,21 @@ function render(force) {
 async function poll() {
   let wait = document.hidden ? 5000 : 1500;
   try {
-    const r = await fetch('/api/state');
+    // a request that hangs (the program ended under it) counts as no answer
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 6000);
+    const r = await fetch('/api/state', { signal: ctl.signal });
+    clearTimeout(timer);
     if (r.status === 403 || r.status === 421) throw new Error('refused');
     state = await r.json();
+    if (instance && state.instance !== instance) {
+      // another run of the program: after an update this page is the old one, so it loads the new one
+      if (updating) sessionStorage.setItem('nordath-updated', state.version);
+      location.reload();
+      return;
+    }
+    instance = state.instance;
+    if (state.usb.modal && state.usb.modal.stage === 'busy') updating = true;
     if (lost) {
       // Nordath Control is back (it was stopped and started again): the page goes on where it was
       lost = false;
@@ -1348,11 +1364,19 @@ async function poll() {
     }
     remember();
     if (!gone) render();
+    const updated = sessionStorage.getItem('nordath-updated');
+    if (updated) {
+      sessionStorage.removeItem('nordath-updated');
+      local = { title: 'Nordath Control is updated', text: `You now have version ${updated}.`, buttons: [{ label: 'Close', primary: true }] };
+      renderOverlay();
+    }
   } catch (e) {
     if (!gone && !lost) {
       lost = true;
       overlaySig = '';
-      $('#overlay').replaceChildren(h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is not running'), h('p', null, 'Start it again, or open the window from its tray icon.')));
+      $('#overlay').replaceChildren(updating
+        ? h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is updating'), h('p', null, 'It restarts by itself and opens a new window. If this one does not come back, you can close it.'))
+        : h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is not running'), h('p', null, 'Start it again, or open the window from its tray icon.')));
       $('#overlay').hidden = false;
     }
     wait = 3000;

@@ -649,6 +649,18 @@ const SETTLED: f32 = 0.4;
 const LEVEL_LIMIT: f32 = 80.0;
 /// The most a reading is raised for what it was still heading for.
 const EXTRA_MAX: f32 = 12.0;
+/// A level that gets hot this early (seconds) is read as it is: there is no time for three windows.
+const HOT_MIN: f32 = 8.0;
+/// The temperature the test load is held at: the processor is loaded as hard as the cooling allows, and no harder. Past it the load is cut, so that the
+/// hardest load (which a good chip turns into 90 °C and more in seconds) never reaches [`ABORT_AT`].
+pub const LOAD_TARGET: f32 = 76.0;
+/// The share of full load the test starts at, when it begins to load the processor.
+pub const LOAD_START: f32 = 0.4;
+
+/// The next load level, 0.1 to 1.0 of the hardest the test can make: up gently while the processor is under [`LOAD_TARGET`], down fast above it.
+pub fn next_duty(duty: f32, temp: f32) -> f32 {
+    (duty + ((LOAD_TARGET - temp) * 0.04).clamp(-0.5, 0.1)).clamp(0.1, 1.0)
+}
 /// A reading this hot ends the benchmark.
 pub const ABORT_AT: f32 = 88.0;
 
@@ -786,8 +798,8 @@ impl Run {
         matches!(self.phase, Phase::LoadLevel(_) | Phase::Header(_) | Phase::Pump)
     }
 
-    /// The averages of the last three windows of a loaded level, and the power over the last one, once there are that many readings.
-    fn windows(&self) -> Option<(f32, f32, f32, f32)> {
+    /// The averages of the last three windows of a loaded level (temperature, then power), once there are that many readings.
+    fn windows(&self) -> Option<([f32; 3], [f32; 3])> {
         if self.at < LEVEL_MIN {
             return None;
         }
@@ -796,12 +808,14 @@ impl Run {
             (!used.is_empty()).then(|| used.iter().sum::<f32>() / used.len() as f32)
         };
         let end = self.at;
-        Some((
-            avg(&self.temps, end - 3.0 * WINDOW, end - 2.0 * WINDOW)?,
-            avg(&self.temps, end - 2.0 * WINDOW, end - WINDOW)?,
-            avg(&self.temps, end - WINDOW, end)?,
-            avg(&self.watts, end - WINDOW, end)?,
-        ))
+        let three = |readings: &[(f32, f32)]| {
+            Some([
+                avg(readings, end - 3.0 * WINDOW, end - 2.0 * WINDOW)?,
+                avg(readings, end - 2.0 * WINDOW, end - WINDOW)?,
+                avg(readings, end - WINDOW, end)?,
+            ])
+        };
+        Some((three(&self.temps)?, three(&self.watts)?))
     }
 
     fn order(&self) -> Order {
@@ -859,12 +873,13 @@ impl Run {
             }
         }
         let windows = if self.loaded() { self.windows() } else { None };
-        let early = temp >= LEVEL_LIMIT && windows.is_some();
-        let calm = windows.is_some_and(|(_, b, c, _)| (c - b).abs() < SETTLED);
-        if self.at >= self.duration() || early || calm {
+        let hot = self.loaded() && temp >= LEVEL_LIMIT && self.at >= HOT_MIN;
+        // settled when neither the temperature nor the power still moves (the test load is cut to hold the temperature, so the power moves instead)
+        let calm = windows.is_some_and(|(t, p)| (t[2] - t[1]).abs() < SETTLED && (p[2] - p[1]).abs() < 0.03 * p[2].max(1.0));
+        if self.at >= self.duration() || hot || calm {
             let from = self.at - AVERAGE_LAST;
             let (t, p) = match windows {
-                Some((a, b, c, watts)) => (Some(settled(a, b, c)), Some(watts)),
+                Some((t, p)) => (Some(settled(t[0], t[1], t[2])), Some(settled(p[0], p[1], p[2]).max(0.0))),
                 None => (Run::average(&self.temps, from), Run::average(&self.watts, from)),
             };
             match self.phase {
@@ -1568,5 +1583,101 @@ mod tests {
         .unwrap();
         assert_eq!(bad.weights.len(), 1);
         assert_eq!(bad.pump_floor, PUMP_LOW);
+    }
+
+    #[test]
+    fn the_test_load_rises_gently_when_cool_and_is_cut_fast_when_hot() {
+        // cool: up by at most a tenth at a time, until it is as hard as it gets
+        assert!((next_duty(LOAD_START, 50.0) - (LOAD_START + 0.1)).abs() < 1e-6);
+        assert_eq!(next_duty(1.0, 50.0), 1.0);
+        // at the target it stays
+        assert!((next_duty(0.7, LOAD_TARGET) - 0.7).abs() < 1e-6);
+        // hot: cut at once, by half at most, and never to nothing
+        assert!(next_duty(1.0, 86.0) <= 0.6);
+        assert!(next_duty(0.2, 95.0) >= 0.1);
+        assert!(next_duty(0.8, 80.0) < 0.8);
+    }
+
+    /// A processor that can draw 250 W and would sit at 115 °C or more if it were loaded flat out with the slowest fans.
+    struct Furnace {
+        water: f32,
+        duty: f32,
+    }
+
+    impl Furnace {
+        fn watts(&self, loaded: bool) -> f32 {
+            if loaded {
+                15.0 + 235.0 * self.duty
+            } else {
+                15.0
+            }
+        }
+
+        fn temp(&mut self, order: &Order, loaded: bool) -> f32 {
+            let watts = self.watts(loaded);
+            let rad = 0.16 - (order.fans as f32 - 30.0) * (0.10 / 70.0);
+            self.water += (25.0 + watts * rad - self.water) * (1.0 - (-1.0f32 / 120.0).exp());
+            self.water + watts * 0.20
+        }
+    }
+
+    #[test]
+    fn the_benchmark_loads_the_processor_as_hard_as_it_can_and_never_cooks_it() {
+        let mut chip = Furnace {
+            water: 28.0,
+            duty: LOAD_START,
+        };
+        let mut run = Run::new("today".into());
+        let mut order = run.first_order();
+        let mut loaded_before = false;
+        let (mut hottest, mut peak, mut temp) = (0.0f32, 0.0f32, 30.0f32);
+        let mut result = None;
+        for _ in 0..6000 {
+            // what the hub does: the load starts gently, then follows the temperature
+            if order.load && !loaded_before {
+                chip.duty = LOAD_START;
+            } else if order.load {
+                chip.duty = next_duty(chip.duty, temp);
+            }
+            loaded_before = order.load;
+            temp = chip.temp(&order, order.load);
+            hottest = hottest.max(temp);
+            peak = peak.max(chip.watts(order.load));
+            match run.tick(1.0, temp, chip.watts(order.load), &[]) {
+                Outcome::Running(o) => order = o,
+                Outcome::Done(r) => {
+                    result = Some(r);
+                    break;
+                }
+            }
+        }
+        let c = result.expect("it ends").expect("it is not stopped for heat and it makes a model");
+        assert!(hottest < ABORT_AT - 3.0, "{hottest} °C");
+        // with the fastest fans the chip is allowed far more than the 100 W a light load makes
+        assert!(peak > 180.0, "{peak} W");
+        assert!(c.resistance.windows(2).all(|w| w[0].1 > w[1].1), "{:?}", c.resistance);
+        // and what it learned still tells a processor at 250 W from one at 100
+        assert!(c.needed_percent(250.0, TARGET, 0.0) > c.needed_percent(100.0, TARGET, 0.0));
+    }
+
+    #[test]
+    fn at_the_maximum_load_the_fans_are_never_asked_for_more_than_a_full_speed() {
+        let m = Calibration {
+            t0: 33.0,
+            resistance: vec![(30, 0.287), (55, 0.268), (100, 0.267)],
+            fans: BTreeMap::new(),
+            made: String::new(),
+            weights: BTreeMap::new(),
+            pump_floor: PUMP_MIN,
+        };
+        let mut c = Controller::new(40.0);
+        for _ in 0..300 {
+            c.step(&m, 82.0, 250.0, 1.0);
+            assert!((0.0..=100.0).contains(&c.percent), "{}", c.percent);
+        }
+        // 250 W cannot be held at the target by any speed, and the gain from fast air is small: it waits for the limit rather than howling
+        assert!(c.percent < 60.0, "{}", c.percent);
+        c.step(&m, PANIC, 250.0, 1.0);
+        assert_eq!(c.percent, 100.0);
     }
 }

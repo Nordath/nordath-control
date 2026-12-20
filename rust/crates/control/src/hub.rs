@@ -12,7 +12,7 @@ use crate::maintenance::Maintenance;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -492,31 +492,92 @@ pub struct RunInfo {
     pub load: bool,
 }
 
-/// The processor loaded on purpose, for the benchmark: one busy thread per core until it is dropped.
-struct LoadGen(Arc<AtomicBool>);
+/// The processor loaded on purpose, for the benchmark: one busy thread per hardware thread until it is dropped. The load is as hard as a processor can be
+/// made to work (wide fused multiply-adds) and its share, from 0 to 1, is set from the temperature (`smart::next_duty`).
+struct LoadGen {
+    stop: Arc<AtomicBool>,
+    /// Thousandths of the time the threads are busy.
+    duty: Arc<AtomicU32>,
+}
+
+/// How long one busy-and-rest cycle of a load thread lasts.
+const LOAD_SLICE: Duration = Duration::from_millis(10);
 
 impl LoadGen {
     fn start() -> LoadGen {
         let stop = Arc::new(AtomicBool::new(false));
+        let duty = Arc::new(AtomicU32::new((smart::LOAD_START * 1000.0) as u32));
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         for _ in 0..cores {
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut x = 1.0f64;
-                while !stop.load(Ordering::Relaxed) {
-                    for _ in 0..20_000 {
-                        x = std::hint::black_box((x * 1.000_000_1).sin().abs() + 1.0);
-                    }
-                }
-            });
+            let (stop, duty) = (stop.clone(), duty.clone());
+            std::thread::spawn(move || burn(&stop, &duty));
         }
-        LoadGen(stop)
+        LoadGen { stop, duty }
+    }
+
+    fn duty(&self) -> f32 {
+        self.duty.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+
+    fn set_duty(&self, share: f32) {
+        self.duty.store((share.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
     }
 }
 
 impl Drop for LoadGen {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One load thread: busy for `duty` of every [`LOAD_SLICE`], resting for the rest, until `stop`.
+fn burn(stop: &AtomicBool, duty: &AtomicU32) {
+    while !stop.load(Ordering::Relaxed) {
+        let share = duty.load(Ordering::Relaxed).min(1000) as f32 / 1000.0;
+        let busy = LOAD_SLICE.mul_f32(share);
+        if !busy.is_zero() {
+            spin(Instant::now() + busy);
+        }
+        if share < 1.0 {
+            std::thread::sleep(LOAD_SLICE - busy);
+        }
+    }
+}
+
+/// Works as hard as the processor can until `until`: wide fused multiply-adds on twelve independent chains when it has them (that keeps every unit busy,
+/// which is the most power it will draw), plain arithmetic when it does not.
+fn spin(until: Instant) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: the two features it needs were just found on this processor
+        unsafe { spin_avx2(until) };
+        return;
+    }
+    let mut x = 1.0f64;
+    while Instant::now() < until {
+        for _ in 0..2_000 {
+            x = std::hint::black_box((x * 1.000_000_1).sin().abs() + 1.0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn spin_avx2(until: Instant) {
+    use std::arch::x86_64::{__m256, _mm256_fmadd_ps, _mm256_set1_ps};
+    // x * 0.9999 + 0.0001 settles at 1: nothing overflows and nothing goes denormal
+    let (keep, add) = (_mm256_set1_ps(0.999_9), _mm256_set1_ps(0.000_1));
+    let mut acc: [__m256; 12] = [_mm256_set1_ps(0.5); 12];
+    loop {
+        for _ in 0..4_000 {
+            for a in acc.iter_mut() {
+                *a = _mm256_fmadd_ps(*a, keep, add);
+            }
+        }
+        std::hint::black_box(&acc);
+        if Instant::now() >= until {
+            break;
+        }
     }
 }
 
@@ -773,6 +834,10 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             (true, false) => s.smart.load = Some(LoadGen::start()),
             (false, true) => s.smart.load = None,
             _ => {}
+        }
+        // as hard as the cooling allows: harder while the processor is cool, cut when it nears the limit
+        if let (Some(load), Some(t)) = (s.smart.load.as_ref(), cpu_temp) {
+            load.set_duty(smart::next_duty(load.duty(), t));
         }
         // the algorithm: one decision for the cooling fans that are on Smart
         let uses_smart = fans.iter().any(|f| {
@@ -2426,5 +2491,29 @@ mod tests {
         let odd = Settings::from_json(&json!({"fanCounts": {"a": 0, "b": 99, "c": "x", "d": 2}}));
         assert_eq!(odd.fan_counts.len(), 1);
         assert_eq!(odd.fan_counts.get("d"), Some(&2));
+    }
+
+    #[test]
+    fn the_test_load_follows_its_share_and_every_thread_stops_with_it() {
+        let load = LoadGen::start();
+        assert!((load.duty() - smart::LOAD_START).abs() < 0.01);
+        load.set_duty(0.55);
+        assert!((load.duty() - 0.55).abs() < 0.01);
+        load.set_duty(7.0);
+        assert_eq!(load.duty(), 1.0);
+        let stop = load.stop.clone();
+        drop(load);
+        assert!(stop.load(Ordering::Relaxed));
+        // a thread given a stop that is already set ends at once, whatever its share
+        let (stop, duty) = (AtomicBool::new(true), AtomicU32::new(1000));
+        burn(&stop, &duty);
+        // and one that is stopped meanwhile ends within a slice or two
+        let stop = Arc::new(AtomicBool::new(false));
+        let duty = Arc::new(AtomicU32::new(500));
+        let (s2, d2) = (stop.clone(), duty.clone());
+        let worker = std::thread::spawn(move || burn(&s2, &d2));
+        std::thread::sleep(Duration::from_millis(60));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
     }
 }

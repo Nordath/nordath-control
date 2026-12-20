@@ -166,6 +166,16 @@ fn authorize(req: &Request, port: u16, token: &str) -> Result<(), Response> {
     Ok(())
 }
 
+/// Tells one run of the program from the next: a page that sees it change knows that Nordath Control was restarted (an update) and loads itself again.
+fn instance() -> u64 {
+    static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    })
+}
+
 fn kind_name(k: Kind) -> &'static str {
     match k {
         Kind::Temp => "temp",
@@ -257,6 +267,7 @@ pub fn state_json(app: &App) -> Value {
         "driver": driver_json(&snap.driver),
         "usb": app.core.json(),
         "mcp": {"enabled": app.mcp.enabled(), "key": app.mcp.key()},
+        "instance": instance().to_string(),
         "smart": {
             "made": snap.smart.made,
             "running": snap.smart.running.as_ref().map(|r| json!({"percent": r.percent, "text": r.text, "elapsed": r.elapsed, "step": r.step,
@@ -1102,6 +1113,15 @@ mod tests {
         assert_eq!(state_of(&app)["fans"][0]["ignored"], false);
         assert_eq!(status(&app, post("/api/fan/ignore", r#"{"id":"nope","ignore":true}"#)), 404);
         assert_eq!(status(&app, post("/api/fan/ignore", &json!({"id": id}).to_string())), 400);
+    }
+
+    #[test]
+    fn the_state_says_which_run_of_the_program_it_comes_from() {
+        let app = app();
+        let (a, b) = (state_of(&app), state_of(&app));
+        let id = a["instance"].as_str().unwrap();
+        assert!(!id.is_empty() && id != "0");
+        assert_eq!(a["instance"], b["instance"]);
     }
 
     #[test]
