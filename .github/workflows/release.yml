@@ -36,6 +36,7 @@ jobs:
         run: |
           ./tools/Build-Release.ps1
           if (-not (Test-Path "release/NordathControl-$env:GITHUB_REF_NAME.exe")) { throw "exe missing" }
+          if (-not (Test-Path "release/NordathControlSetup.exe")) { throw "setup exe missing" }
 
       - name: Changelog
         shell: pwsh
@@ -45,7 +46,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME "release/NordathControl-$env:GITHUB_REF_NAME.exe" --title $env:GITHUB_REF_NAME --notes-file notes.md --verify-tag
+        run: gh release create $env:GITHUB_REF_NAME "release/NordathControl-$env:GITHUB_REF_NAME.exe" "release/NordathControlSetup.exe" --title $env:GITHUB_REF_NAME --notes-file notes.md --verify-tag
 
       # Nordath Control asks for this file to see whether a newer release is out. A plain download has no hourly limit, unlike api.github.com
       # (60 requests an hour for one address).

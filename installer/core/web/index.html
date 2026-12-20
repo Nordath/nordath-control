@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up {{NAME}}</title>
+<link rel="stylesheet" href="/style.css">
+<style>:root { --accent: {{ACCENT}}; --accent-rgb: {{ACCENT_RGB}}; }</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="who"><img src="/icon.png" alt=""><span id="who"></span></div>
+    <ol id="steps" aria-label="Steps"></ol>
+    <div class="bar"><i id="bar"></i></div>
+  </header>
+  <main id="page" aria-live="polite"></main>
+  <footer>
+    <span class="brand">Nordath</span>
+    <div class="buttons"><button id="back" class="ghost"></button><button id="next" class="primary"></button></div>
+  </footer>
+</div>
+<script>window.PRODUCT = {{PRODUCT_JSON}};</script>
+<script src="/app.js"></script>
+</body>
+</html>

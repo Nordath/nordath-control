@@ -26,6 +26,8 @@ else
   echo "  lints (windows)                               SKIPPED (needs the windows-gnu target and mingw-w64)"
 fi
 step "the page script parses" bash -c 'command -v node >/dev/null || exit 0; node --check rust/crates/control/web/app.js'
+step "installer tests" bash -c "cd '$ROOT/installer/core' && cargo test --locked"
+step "installer page script parses" bash -c 'command -v node >/dev/null || exit 0; node --check installer/core/web/app.js'
 # Nordath's copy rules: no em dash anywhere, no AI name or attribution in the files
 EM=$(printf '\342\200\224')
 step "no em dash" bash -c "! git -C '$ROOT' ls-files -z | xargs -0 grep -I -l '$EM'"

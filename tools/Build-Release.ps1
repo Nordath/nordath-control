@@ -40,6 +40,17 @@ try {
     Invoke-Cargo @("build", "--release", "--locked")
 } finally { Pop-Location }
 
+# The setup wizard (installer\core is a copy of nordath-installer, never edited here): one small exe with a stable name, which downloads and checks the latest release.
+Push-Location (Join-Path $root "installer\core")
+try {
+    $env:NORDATH_PRODUCT = Join-Path $root "installer\product.json"
+    if (-not $SkipGates) { Write-Output "Installer gates: tests ..."; Invoke-Cargo @("test", "--locked") }
+    Write-Output "Building the setup (cargo build --release) ..."
+    Invoke-Cargo @("build", "--release", "--locked")
+} finally { Pop-Location; Remove-Item Env:NORDATH_PRODUCT -ErrorAction SilentlyContinue }
+$setupBuilt = Join-Path $root "installer\core\target\release\nordath-setup.exe"
+if (-not (Test-Path $setupBuilt)) { throw "expected build output not found: $setupBuilt" }
+
 $built = Join-Path $root "rust\target\release\nordath-control.exe"
 if (-not (Test-Path $built)) { throw "expected build output not found: $built" }
 $out = Join-Path $root "release"
@@ -47,5 +58,8 @@ New-Item -ItemType Directory -Path $out -Force | Out-Null
 $exe = Join-Path $out "NordathControl-$Version.exe"
 Copy-Item $built $exe -Force
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+# NordathControlSetup, not NordathControl-Setup: the update check reads every NordathControl-*.exe as a program release.
+Copy-Item $setupBuilt (Join-Path $out "NordathControlSetup.exe") -Force
 Write-Output "release: $exe"
+Write-Output "setup:   $(Join-Path $out 'NordathControlSetup.exe')"
 Write-Output "sha256:  $hash"

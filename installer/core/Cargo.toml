@@ -1,0 +1,32 @@
+[package]
+name = "nordath-setup"
+description = "The Nordath setup wizard: downloads, checks and installs one Nordath tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+repository = "https://github.com/Nordath/nordath-installer"
+
+[lib]
+name = "nordath_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nordath-setup"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+getrandom = "0.3"
+sha2 = "0.10"
+ureq = "3"
+
+[build-dependencies]
+serde_json = "1"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
