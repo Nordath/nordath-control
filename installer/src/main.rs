@@ -106,6 +106,16 @@ fn main() {
             }
         });
     }
+    #[cfg(windows)]
+    if args.open {
+        let quit_app = Arc::clone(&app);
+        let title = format!("Set up {}", app.product.name);
+        // Only returns when the native window could not be made; otherwise the process ends with the window.
+        let Err(e) = nordath_setup::native::run(&title, &url, nordath_setup::product::ICON, 700.0, 520.0, move || {
+            quit_app.quit.load(Ordering::SeqCst)
+        });
+        eprintln!("nordath-setup: no native window ({e}), using a browser window");
+    }
     let mut window = None;
     if args.open {
         window = window::open(&url, 700, 520);

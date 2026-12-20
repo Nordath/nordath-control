@@ -4,6 +4,7 @@
   "tagline": "Fans, cooling, lights and USB. Nothing else.",
   "publisher": "Nordath",
   "icon": "icon.png",
+  "exeIcon": "../rust/crates/control/assets/app.ico",
   "accent": "#2f8f5b",
   "exe": "NordathControl.exe",
   "installFolder": "Nordath Control",
@@ -11,7 +12,10 @@
   "downloadPrefix": "https://github.com/Nordath/nordath-control/releases/download/",
   "assetPrefix": "NordathControl-",
   "requires": "Windows 10 or 11",
-  "license": { "name": "GNU General Public License v3.0", "url": "https://github.com/Nordath/nordath-control/blob/main/LICENSE" },
+  "license": {
+    "name": "GNU General Public License v3.0",
+    "url": "https://github.com/Nordath/nordath-control/blob/main/LICENSE"
+  },
   "notice": [
     "This setup downloads the latest version of Nordath Control from its release page and checks it against the SHA-256 published with it before anything is installed.",
     "Nothing is installed outside the folder you choose, apart from an optional Start menu shortcut. Nordath Control asks for administrator rights when it starts, because turning a USB device off and driving a graphics card's fans need them.",

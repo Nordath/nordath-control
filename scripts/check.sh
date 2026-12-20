@@ -26,8 +26,12 @@ else
   echo "  lints (windows)                               SKIPPED (needs the windows-gnu target and mingw-w64)"
 fi
 step "the page script parses" bash -c 'command -v node >/dev/null || exit 0; node --check rust/crates/control/web/app.js'
-step "installer tests" bash -c "cd '$ROOT/installer/core' && cargo test --locked"
-step "installer page script parses" bash -c 'command -v node >/dev/null || exit 0; node --check installer/core/web/app.js'
+step "installer: format, lints, tests" bash -c "cd '$ROOT/installer' && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked"
+# The setup's Windows code (the native window, the shortcut) checks without mingw: it has no C code of its own
+if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-gnu; then
+  step "installer lints (windows)" bash -c "cd '$ROOT/installer' && NORDATH_NO_RESOURCES=1 cargo clippy --target x86_64-pc-windows-gnu --all-targets --locked -- -D warnings"
+fi
+step "installer page script parses" bash -c 'command -v node >/dev/null || exit 0; node --check installer/web/app.js'
 # Nordath's copy rules: no em dash anywhere, no AI name or attribution in the files
 EM=$(printf '\342\200\224')
 step "no em dash" bash -c "! git -C '$ROOT' ls-files -z | xargs -0 grep -I -l '$EM'"

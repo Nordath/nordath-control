@@ -40,15 +40,14 @@ try {
     Invoke-Cargo @("build", "--release", "--locked")
 } finally { Pop-Location }
 
-# The setup wizard (installer\core is a copy of nordath-installer, never edited here): one small exe with a stable name, which downloads and checks the latest release.
-Push-Location (Join-Path $root "installer\core")
+# The setup wizard (installer\): one small exe with a stable name, which downloads and checks the latest release.
+Push-Location (Join-Path $root "installer")
 try {
-    $env:NORDATH_PRODUCT = Join-Path $root "installer\product.json"
     if (-not $SkipGates) { Write-Output "Installer gates: tests ..."; Invoke-Cargo @("test", "--locked") }
     Write-Output "Building the setup (cargo build --release) ..."
     Invoke-Cargo @("build", "--release", "--locked")
-} finally { Pop-Location; Remove-Item Env:NORDATH_PRODUCT -ErrorAction SilentlyContinue }
-$setupBuilt = Join-Path $root "installer\core\target\release\nordath-setup.exe"
+} finally { Pop-Location }
+$setupBuilt = Join-Path $root "installer\target\release\nordath-setup.exe"
 if (-not (Test-Path $setupBuilt)) { throw "expected build output not found: $setupBuilt" }
 
 $built = Join-Path $root "rust\target\release\nordath-control.exe"
