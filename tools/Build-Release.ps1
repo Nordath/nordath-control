@@ -1,11 +1,11 @@
 # Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
 <#
 .SYNOPSIS
-    One command, one exe: runs the gates and builds release\NordathControl-<version>.exe, the single portable program.
+    One command, one file: runs the gates and builds release\setup-<version>.exe, the setup that carries the program (the only file of a release).
 
 .DESCRIPTION
     The version comes from the VERSION file and from nowhere else: it is stamped into the file name and the exe's version resource.
-    The exe asks Windows for administrator rights when it starts (turning a USB device off needs them).
+    The program asks Windows for administrator rights when it starts (turning a USB device off needs them); the setup does not.
 #>
 param([switch]$SkipGates)
 
@@ -40,25 +40,31 @@ try {
     Invoke-Cargo @("build", "--release", "--locked")
 } finally { Pop-Location }
 
-# The setup wizard (installer\): one small exe with a stable name, which downloads and checks the latest release.
+# The program, as built above: the setup carries it.
+$built = Join-Path $root "rust\target\release\nordath-control.exe"
+if (-not (Test-Path $built)) { throw "expected build output not found: $built" }
+
+# The setup wizard (installer\): the one file of a release. It carries the program (compressed, with its SHA-256), so nothing is downloaded.
 Push-Location (Join-Path $root "installer")
 try {
-    if (-not $SkipGates) { Write-Output "Installer gates: tests ..."; Invoke-Cargo @("test", "--locked") }
+    $env:NORDATH_PAYLOAD = $built
+    if (-not $SkipGates) {
+        Write-Output "Installer gates: fmt, clippy, tests ..."
+        Invoke-Cargo @("fmt", "--check")
+        Invoke-Cargo @("clippy", "--all-targets", "--locked", "--", "-D", "warnings")
+        Invoke-Cargo @("test", "--locked")
+    }
     Write-Output "Building the setup (cargo build --release) ..."
     Invoke-Cargo @("build", "--release", "--locked")
-} finally { Pop-Location }
+} finally { Pop-Location; Remove-Item Env:NORDATH_PAYLOAD -ErrorAction SilentlyContinue }
 $setupBuilt = Join-Path $root "installer\target\release\nordath-setup.exe"
 if (-not (Test-Path $setupBuilt)) { throw "expected build output not found: $setupBuilt" }
 
-$built = Join-Path $root "rust\target\release\nordath-control.exe"
-if (-not (Test-Path $built)) { throw "expected build output not found: $built" }
 $out = Join-Path $root "release"
+if (Test-Path $out) { Remove-Item (Join-Path $out "*") -Force -Recurse }
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$exe = Join-Path $out "NordathControl-$Version.exe"
-Copy-Item $built $exe -Force
-$hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-# NordathControlSetup, not NordathControl-Setup: the update check reads every NordathControl-*.exe as a program release.
-Copy-Item $setupBuilt (Join-Path $out "NordathControlSetup.exe") -Force
-Write-Output "release: $exe"
-Write-Output "setup:   $(Join-Path $out 'NordathControlSetup.exe')"
+$setup = Join-Path $out "setup-$Version.exe"
+Copy-Item $setupBuilt $setup -Force
+$hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+Write-Output "release: $setup"
 Write-Output "sha256:  $hash"

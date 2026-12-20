@@ -225,7 +225,7 @@ impl Core {
             return;
         };
         if info.download_url.is_none() || info.sha256.is_none() {
-            self.update_failed("This release has no exe file Nordath Control can check. Download it from the release page.");
+            self.update_failed("This release has no setup file Nordath Control can check. Download it from the release page.");
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));

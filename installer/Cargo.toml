@@ -1,6 +1,6 @@
 [package]
 name = "nordath-setup"
-description = "The Nordath Control setup wizard: downloads, checks and installs the latest release"
+description = "The Nordath Control setup wizard: installs the program it carries"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
@@ -16,22 +16,21 @@ name = "nordath-setup"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1"
 getrandom = "0.3"
 serde_json = "1"
 sha2 = "0.10"
 
-# Windows: the system's TLS (schannel: the Windows certificate store, no C compiler) and a native window around WebView2, which Windows 10 and 11 include.
+# Windows: a native window around WebView2, which Windows 10 and 11 include.
 [target.'cfg(windows)'.dependencies]
-ureq = { version = "3", default-features = false, features = ["native-tls"] }
 wry = "0.58"
 tao = "0.38"
 png = "0.18"
 
-[target.'cfg(not(windows))'.dependencies]
-ureq = "3"
-
 [build-dependencies]
+flate2 = "1"
 serde_json = "1"
+sha2 = "0.10"
 winresource = "0.1"
 
 [profile.release]

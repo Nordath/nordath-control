@@ -49,9 +49,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with: { workspaces: rust }
-      - name: The exe builds (nothing is published)
+      - name: The setup builds (nothing is published)
         shell: pwsh
         run: |
           ./tools/Build-Release.ps1 -SkipGates
           $v = (Get-Content VERSION -TotalCount 1).Trim()
-          if (-not (Test-Path "release/NordathControl-$v.exe")) { throw "exe missing" }
+          if (-not (Test-Path "release/setup-$v.exe")) { throw "setup exe missing" }

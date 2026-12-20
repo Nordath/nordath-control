@@ -2,8 +2,8 @@
 //! The wizard's local page. It listens on 127.0.0.1 only and answers only the window the setup opened: the address carries a random token
 //! that becomes a cookie, every request must name this host, and a POST must come from this page.
 
-use crate::http::Http;
-use crate::install::{self, Progress, Source};
+use crate::install::{self, Progress};
+use crate::payload;
 use crate::product::{self, Product};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -19,8 +19,6 @@ const SCRIPT: &str = include_str!("../web/app.js");
 
 pub struct App {
     pub product: Product,
-    pub source: Source,
-    pub http: Box<dyn Http>,
     pub token: String,
     pub port: u16,
     pub progress: Mutex<Progress>,
@@ -185,10 +183,11 @@ pub fn handle(app: &Arc<App>, mut stream: TcpStream) {
             v["windows"] = json!(cfg!(windows));
             json_response(&mut stream, 200, v);
         }
-        ("GET", "/api/release") => match install::latest(app.http.as_ref(), &app.product, &app.source) {
-            Ok(r) => json_response(&mut stream, 200, json!({ "version": r.version, "size": r.size })),
-            Err(e) => json_response(&mut stream, 200, json!({ "error": e })),
-        },
+        ("GET", "/api/about") => json_response(
+            &mut stream,
+            200,
+            json!({ "version": payload::VERSION, "size": payload::size(), "demo": payload::IS_DEMO }),
+        ),
         ("POST", "/api/install") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
             let Some(dir) = body["dir"]
@@ -204,14 +203,14 @@ pub fn handle(app: &Arc<App>, mut stream: TcpStream) {
             }
             let app = Arc::clone(app);
             std::thread::spawn(move || {
-                let _ = install::run(app.http.as_ref(), &app.product, &app.source, &dir, shortcut, &app.progress);
+                let _ = install::run(&app.product, &dir, shortcut, &app.progress);
                 app.busy.store(false, Ordering::SeqCst);
             });
             json_response(&mut stream, 200, json!({ "ok": true }));
         }
         ("POST", "/api/launch") => {
             let path = app.progress.lock().unwrap().installed.clone();
-            match path.map(|p| install::launch(std::path::Path::new(&p))) {
+            match path.map(|p| install::launch(std::path::Path::new(&p), None)) {
                 Some(Ok(())) => json_response(&mut stream, 200, json!({ "ok": true })),
                 Some(Err(e)) => json_response(&mut stream, 200, json!({ "error": e })),
                 None => json_response(&mut stream, 400, json!({ "error": "nothing is installed yet" })),

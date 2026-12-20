@@ -1,7 +1,7 @@
 // Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
-//! Looking for a newer Nordath Control, and installing it: the Cairn launcher's update, for a single exe. Nothing is downloaded or installed by itself:
-//! the window says what is new and asks. The exe is fetched from this repository's own address, checked against the SHA-256 GitHub lists for
-//! it, and put in the place of the running one, which is kept beside it until the next start.
+//! Looking for a newer Nordath Control, and installing it. A release holds one file, `setup-X.Y.Z.exe`, which carries the program. Nothing is downloaded
+//! or installed by itself: the window says what is new and asks. The setup is fetched from this repository's own address, checked against the SHA-256
+//! GitHub lists for it, and run silently over the running program (which it renames aside, kept until the next start); the new one is then started.
 
 use crate::http::Http;
 use serde_json::Value;
@@ -13,8 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const RELEASES_URL: &str = "https://api.github.com/repos/Nordath/nordath-control/releases?per_page=8";
 const DOWNLOAD_PREFIX: &str = "https://github.com/Nordath/nordath-control/releases/download/";
-/// The newest release publishes this file; a plain download is not held to the API's 60 requests an hour for one address.
-const MANIFEST_URL: &str = "https://github.com/Nordath/nordath-control/releases/latest/download/update.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -65,7 +63,7 @@ pub fn newer(releases_json: &str, current: &str) -> Option<UpdateInfo> {
         let (mut url, mut sha, mut size) = (None, None, 0i64);
         for a in r.get("assets").and_then(Value::as_array).into_iter().flatten() {
             let name = a.get("name").and_then(Value::as_str).unwrap_or("");
-            if !name.starts_with("NordathControl-") || !name.ends_with(".exe") {
+            if !name.starts_with("setup-") || !name.ends_with(".exe") {
                 continue;
             }
             url = a.get("browser_download_url").and_then(Value::as_str).map(str::to_string);
@@ -124,30 +122,16 @@ pub enum Check {
     Unreachable,
 }
 
-/// Asks GitHub: the manifest of the newest release first, then the API.
+/// Asks GitHub's API for the latest releases.
 pub fn check(http: &dyn Http, current: &str) -> Check {
-    let manifest = http
-        .get_with(MANIFEST_URL, Some("application/vnd.github+json"))
+    let json = match http
+        .get_with(RELEASES_URL, Some("application/vnd.github+json"))
         .ok()
         .filter(|r| r.is_success())
-        .and_then(|r| r.text(1 << 20).ok())
-        .filter(|t| {
-            serde_json::from_str::<Value>(t)
-                .ok()
-                .and_then(|v| v.as_array().map(|a| !a.is_empty()))
-                .unwrap_or(false)
-        });
-    let json = match manifest {
-        Some(m) => m,
-        None => match http
-            .get_with(RELEASES_URL, Some("application/vnd.github+json"))
-            .ok()
-            .filter(|r| r.is_success())
-            .and_then(|r| r.text(4 << 20).ok())
-        {
-            Some(j) => j,
-            None => return Check::Unreachable,
-        },
+        .and_then(|r| r.text(4 << 20).ok())
+    {
+        Some(j) => j,
+        None => return Check::Unreachable,
     };
     match newer(&json, current) {
         Some(i) => Check::Newer(i),
@@ -159,15 +143,15 @@ fn update_dir() -> PathBuf {
     std::env::temp_dir().join("NordathControl-update")
 }
 
-/// Downloads the exe into the temp folder and checks it; `Ok(path)` or why not.
+/// Downloads the setup into the temp folder and checks it; `Ok(path)` or why not.
 pub fn download(info: &UpdateInfo, http: &dyn Http, progress: &mut dyn FnMut(f64), cancel: &AtomicBool) -> Result<PathBuf, String> {
     let (Some(url), Some(want)) = (&info.download_url, &info.sha256) else {
-        return Err("this release has no exe file with a checksum".into());
+        return Err("this release has no setup file with a checksum".into());
     };
     let dir = update_dir();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join(format!(
-        "NordathControl-{}.exe",
+        "setup-{}.exe",
         info.tag
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
@@ -213,27 +197,15 @@ fn old_copy(exe: &Path) -> PathBuf {
     exe.with_extension("exe.old")
 }
 
-/// Puts `downloaded` in the place of `exe`. A running exe can be renamed but not overwritten, so it is renamed first; if the new one cannot be put in
-/// its place the old one is given back.
-pub fn replace(exe: &Path, downloaded: &Path) -> Result<(), String> {
-    let old = old_copy(exe);
-    let _ = fs::remove_file(&old);
-    fs::rename(exe, &old).map_err(|e| e.to_string())?;
-    if let Err(e) = fs::copy(downloaded, exe) {
-        let _ = fs::remove_file(exe);
-        let _ = fs::rename(&old, exe);
-        return Err(e.to_string());
-    }
-    let _ = fs::remove_file(downloaded);
-    Ok(())
-}
-
-/// Replaces this exe with `downloaded` and starts the new one (`--relaunch`: it waits for this one to end). The caller ends this process.
+/// Runs the downloaded setup silently over this program, in its own folder, and has it start the new one (`--relaunch`: it waits for this one to
+/// end). The setup renames this exe aside (a running exe can be renamed, not overwritten) and puts the new one in its place. The caller ends this process.
 pub fn install(downloaded: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    replace(&exe, downloaded)?;
-    std::process::Command::new(&exe)
-        .arg("--relaunch")
+    let dir = exe.parent().ok_or("the program has no folder")?;
+    std::process::Command::new(downloaded)
+        .args(["--silent", "--no-shortcut", "--dir"])
+        .arg(dir)
+        .args(["--start-with", "--relaunch"])
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -254,7 +226,7 @@ mod tests {
 
     fn release(tag: &str, sha: &str, url_tag: &str) -> String {
         format!(
-            r#"{{"tag_name":"{tag}","html_url":"https://github.com/Nordath/nordath-control/releases/tag/{tag}","body":"- A change\n- **Bold** `code`","assets":[{{"name":"NordathControl-{tag}.exe","size":1000,"digest":"sha256:{sha}","browser_download_url":"https://github.com/Nordath/nordath-control/releases/download/{url_tag}/NordathControl-{tag}.exe"}}]}}"#
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/Nordath/nordath-control/releases/tag/{tag}","body":"- A change\n- **Bold** `code`","assets":[{{"name":"setup-{tag}.exe","size":1000,"digest":"sha256:{sha}","browser_download_url":"https://github.com/Nordath/nordath-control/releases/download/{url_tag}/setup-{tag}.exe"}}]}}"#
         )
     }
 
@@ -267,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_release_newer_than_this_one_is_offered_with_its_exe() {
+    fn the_newest_release_newer_than_this_one_is_offered_with_its_setup() {
         let sha = "ab".repeat(32);
         let json = format!(
             "[{},{},{}]",
@@ -278,7 +250,7 @@ mod tests {
         let i = newer(&json, "0.3.38").unwrap();
         assert_eq!((i.tag.as_str(), i.size), ("0.3.40", 1000));
         assert_eq!(i.sha256.as_deref(), Some(sha.as_str()));
-        assert!(i.download_url.unwrap().ends_with("0.3.40/NordathControl-0.3.40.exe"));
+        assert!(i.download_url.unwrap().ends_with("0.3.40/setup-0.3.40.exe"));
         assert_eq!(i.notes, "- A change\n- Bold code");
         assert!(newer(&json, "0.3.40").is_none() && newer(&json, "0.4.0+x").is_none());
         assert!(newer(&json, "garbage").is_none() && newer("not json", "0.1.0").is_none());
@@ -298,24 +270,19 @@ mod tests {
     }
 
     #[test]
-    fn a_check_uses_the_manifest_then_the_api_and_says_when_it_could_not_ask() {
+    fn a_check_asks_the_api_and_says_when_it_could_not_ask() {
         let sha = "ab".repeat(32);
-        let h = FakeHttp::serving(MANIFEST_URL, format!("[{}]", release("0.9.0", &sha, "0.9.0")).as_bytes());
-        assert!(matches!(check(&h, "0.3.38"), Check::Newer(i) if i.tag == "0.9.0"));
-        assert_eq!(check(&h, "0.9.0"), Check::Current);
         let api = FakeHttp::serving(RELEASES_URL, format!("[{}]", release("0.8.0", &sha, "0.8.0")).as_bytes());
         assert!(matches!(check(&api, "0.3.38"), Check::Newer(i) if i.tag == "0.8.0"));
-        let empty_manifest = FakeHttp::serving(MANIFEST_URL, b"[]");
-        empty_manifest.put(RELEASES_URL, 200, format!("[{}]", release("0.8.0", &sha, "0.8.0")).as_bytes());
-        assert!(matches!(check(&empty_manifest, "0.1.0"), Check::Newer(_)));
+        assert_eq!(check(&api, "0.8.0"), Check::Current);
         assert_eq!(check(&FakeHttp::default(), "0.3.38"), Check::Unreachable);
     }
 
     #[test]
-    fn the_exe_is_downloaded_checked_and_a_wrong_one_is_deleted() {
+    fn the_setup_is_downloaded_checked_and_a_wrong_one_is_deleted() {
         let body = b"pretend exe".to_vec();
         let sha: String = Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
-        let url = "https://github.com/Nordath/nordath-control/releases/download/9.9.9/NordathControl-9.9.9.exe";
+        let url = "https://github.com/Nordath/nordath-control/releases/download/9.9.9/setup-9.9.9.exe";
         let h = FakeHttp::serving(url, &body);
         let info = UpdateInfo {
             tag: "9.9.9".into(),
@@ -337,7 +304,7 @@ mod tests {
             download(&wrong, &h, &mut |_| {}, &AtomicBool::new(false)).unwrap_err(),
             "the downloaded file does not match its checksum"
         );
-        assert!(!update_dir().join("NordathControl-9.9.9.exe").exists());
+        assert!(!update_dir().join("setup-9.9.9.exe").exists());
         let no_sum = UpdateInfo {
             sha256: None,
             ..info.clone()
@@ -347,22 +314,5 @@ mod tests {
         assert!(download(&info, &FakeHttp::default(), &mut |_| {}, &AtomicBool::new(false))
             .unwrap_err()
             .contains("404"));
-    }
-
-    #[test]
-    fn the_new_exe_takes_the_place_of_the_old_one_which_is_kept_beside_it() {
-        let dir = std::env::temp_dir().join(format!("nordath-replace-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (exe, new) = (dir.join("NordathControl.exe"), dir.join("download.exe"));
-        fs::write(&exe, b"old").unwrap();
-        fs::write(&new, b"new").unwrap();
-        replace(&exe, &new).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"new");
-        assert_eq!(fs::read(old_copy(&exe)).unwrap(), b"old");
-        assert!(!new.exists());
-        // a download that is gone gives the old exe back
-        assert!(replace(&exe, &dir.join("missing.exe")).is_err());
-        assert_eq!(fs::read(&exe).unwrap(), b"new");
-        let _ = fs::remove_dir_all(dir);
     }
 }

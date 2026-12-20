@@ -28,13 +28,11 @@ function buttons(back, next, nextDisabled) {
 
 function welcome() {
   const r = S.release;
-  const pill = !r ? `<span class="pill wait"><i class="dot"></i>Looking for the latest version</span>`
-    : r.error ? `<span class="pill bad"><i class="dot"></i>${esc(r.error)}</span>`
-    : `<span class="pill"><i class="dot"></i>Latest version ${esc(r.version)}${r.size ? " &middot; " + mb(r.size) : ""}</span>`;
   $("page").innerHTML = `<div class="center"><img class="hero" src="/icon.png" alt="">
-    <h1>Install ${esc(P.name)}</h1><p class="sub">${esc(P.tagline)}</p>${pill}
-    <p class="fine">Requires ${esc(P.requires)}. This setup downloads the program and checks it before installing.</p></div>`;
-  buttons("", "Next", !r || !!r.error);
+    <h1>Install ${esc(P.name)}</h1><p class="sub">${esc(P.tagline)}</p>
+    <span class="pill"><i class="dot"></i>Version ${esc(r.version)} &middot; ${mb(r.size)}</span>
+    <p class="fine">Requires ${esc(P.requires)}. Nothing is downloaded: this setup carries the program and checks it before installing.</p></div>`;
+  buttons("", "Next", false);
 }
 
 function licence() {
@@ -48,7 +46,7 @@ function licence() {
 function location_() {
   $("page").innerHTML = `<h1>Where to install</h1><p class="sub">It is installed for you alone: no administrator rights are needed to set it up.</p>
     <label class="field" for="dir">Folder</label><input type="text" id="dir" value="${esc(S.dir)}" spellcheck="false">
-    <p class="hint">${S.release && S.release.size ? "About " + mb(S.release.size) + " of space. " : ""}An older install in this folder is replaced.</p>
+    <p class="hint">About ${mb(S.release.size)} of space. An older install in this folder is replaced.</p>
     ${S.state.windows ? `<label class="check"><input type="checkbox" id="shortcut" ${S.shortcut ? "checked" : ""}>Add ${esc(P.name)} to the Start menu</label>
     <label class="check"><input type="checkbox" id="launch" ${S.launch ? "checked" : ""}>Start ${esc(P.name)} when the install is done</label>` : ""}`;
   $("dir").oninput = (e) => { S.dir = e.target.value; $("next").disabled = !S.dir.trim(); };
@@ -56,7 +54,7 @@ function location_() {
   buttons("Back", "Install", !S.dir.trim());
 }
 
-const TASKS = [["looking", "Looking up the latest version"], ["downloading", "Downloading"], ["verifying", "Checking the SHA-256"], ["installing", "Installing"]];
+const TASKS = [["extracting", "Unpacking"], ["verifying", "Checking the SHA-256"], ["installing", "Installing"]];
 
 function installing() {
   const st = S.state, i = TASKS.findIndex((t) => t[0] === st.phase);
@@ -66,10 +64,10 @@ function installing() {
     return;
   }
   const pct = st.total ? Math.min(100, (st.done / st.total) * 100) : 0;
-  $("page").innerHTML = `<h1>Installing ${esc(P.name)}${st.version ? " " + esc(st.version) : ""}</h1><p class="sub">This takes a moment. Keep this window open.</p>
+  $("page").innerHTML = `<h1>Installing ${esc(P.name)} ${esc(st.version)}</h1><p class="sub">This takes a moment. Keep this window open.</p>
     <ul class="tasks">${TASKS.map((t, k) => `<li class="${k < i ? "done" : k === i ? "on" : ""}"><span class="mark"></span>${t[1]}</li>`).join("")}</ul>
-    <div class="progress"><i style="width:${st.phase === "downloading" ? pct : st.phase === "looking" ? 0 : 100}%"></i></div>
-    <div class="meta"><span>${st.phase === "downloading" ? "Downloading" : ""}</span><span>${st.total ? mb(st.done) + " of " + mb(st.total) : ""}</span></div>`;
+    <div class="progress"><i style="width:${st.phase === "extracting" ? pct : 100}%"></i></div>
+    <div class="meta"><span>${st.phase === "extracting" ? "Unpacking" : ""}</span><span>${st.total ? mb(st.done) + " of " + mb(st.total) : ""}</span></div>`;
   buttons("", "", false);
 }
 
@@ -93,7 +91,7 @@ async function poll() {
 
 async function startInstall() {
   S.step = 3;
-  S.state = { ...S.state, phase: "looking", done: 0, total: 0, error: null };
+  S.state = { ...S.state, phase: "extracting", done: 0, total: S.release.size, error: null };
   render();
   await api("/api/install", { dir: S.dir.trim(), shortcut: S.shortcut });
   clearInterval(S.timer);
@@ -112,9 +110,8 @@ $("next").onclick = async () => {
 (async () => {
   S.state = await api("/api/state");
   S.dir = S.state.defaultDir;
+  S.release = await api("/api/about");
   render();
   setInterval(() => api("/api/ping", {}), 2000);
   api("/api/ping", {});
-  S.release = await api("/api/release");
-  if (S.step === 0) render();
 })();

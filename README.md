@@ -33,9 +33,7 @@ A control centre for a PC that does everything itself, with no big app to instal
 
 ### Installation
 
-Download [`NordathControlSetup.exe`](https://github.com/Nordath/nordath-control/releases/latest/download/NordathControlSetup.exe) and run it: a small setup that downloads the latest version, checks it against its published SHA-256 and installs it for you alone (no administrator rights needed to set it up).
-
-Or download the latest `NordathControl-X.Y.Z.exe` from the [Releases](https://github.com/Nordath/nordath-control/releases) page and run it: it is the whole program in one file, with nothing to install.
+Download `setup-X.Y.Z.exe` from the [Releases](https://github.com/Nordath/nordath-control/releases) page and run it. It carries the program (nothing is downloaded), checks it against its SHA-256 and installs it for you alone, in a folder you choose (no administrator rights are needed to set it up).
 
 The program is not code-signed yet, so Windows may warn: click **More info**, then **Run anyway**. It asks for administrator rights, because
 turning a USB device off and driving a graphics card's fans need them.

@@ -1,10 +1,9 @@
 // Copyright (C) 2026 Nordath. SPDX-License-Identifier: GPL-3.0-only
-//! The install itself: look up the latest release, download it next to its destination, check the SHA-256, then put it in place.
+//! The install itself: unpack the program next to its destination, check its SHA-256 against the one the build recorded, then put it in place.
 //! A file that does not match is deleted and nothing is installed.
 
-use crate::http::Http;
+use crate::payload;
 use crate::product::Product;
-use crate::release::{self, Release};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -14,11 +13,10 @@ use std::sync::Mutex;
 /// Where the wizard is, as the page reads it.
 #[derive(Debug, Clone, Default)]
 pub struct Progress {
-    /// `idle`, `looking`, `downloading`, `verifying`, `installing`, `done` or `failed`.
+    /// `idle`, `extracting`, `verifying`, `installing`, `done` or `failed`.
     pub phase: &'static str,
     pub done: u64,
     pub total: u64,
-    pub version: String,
     pub error: Option<String>,
     pub installed: Option<String>,
 }
@@ -26,37 +24,8 @@ pub struct Progress {
 impl Progress {
     pub fn to_json(&self) -> Value {
         json!({ "phase": if self.phase.is_empty() { "idle" } else { self.phase }, "done": self.done, "total": self.total,
-                "version": self.version, "error": self.error, "installed": self.installed })
+                "version": payload::VERSION, "error": self.error, "installed": self.installed })
     }
-}
-
-/// What differs between the real run and a test: where the manifest is and which download addresses are trusted.
-#[derive(Debug, Clone, Default)]
-pub struct Source {
-    pub manifest_url: Option<String>,
-    pub trusted_prefix: Option<String>,
-}
-
-pub fn manifest_url<'a>(product: &'a Product, source: &'a Source) -> &'a str {
-    source.manifest_url.as_deref().unwrap_or(&product.manifest_url)
-}
-
-pub fn latest(http: &dyn Http, product: &Product, source: &Source) -> Result<Release, String> {
-    let url = manifest_url(product, source);
-    let response = http.get(url).map_err(|e| format!("could not reach {url}: {e}"))?;
-    if !(200..300).contains(&response.status) {
-        return Err(format!(
-            "the release list answered {} (is a release published yet?)",
-            response.status
-        ));
-    }
-    let mut text = String::new();
-    response
-        .body
-        .take(2_000_000)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("could not read the release list: {e}"))?;
-    release::pick(&text, product, source.trusted_prefix.as_deref())
 }
 
 /// The folder offered by default: per user, so no administrator rights are needed to install.
@@ -76,16 +45,29 @@ fn set(progress: &Mutex<Progress>, f: impl FnOnce(&mut Progress)) {
     f(&mut progress.lock().unwrap());
 }
 
-/// Runs the whole install. Progress is reported through `progress`; the installed program's path is returned.
-pub fn run(
-    http: &dyn Http,
+/// Installs the program this setup carries. Progress is reported through `progress`; the installed program's path is returned.
+pub fn run(product: &Product, dir: &Path, shortcut: bool, progress: &Mutex<Progress>) -> Result<PathBuf, String> {
+    run_with(
+        product,
+        payload::reader(),
+        payload::SHA256,
+        payload::size(),
+        dir,
+        shortcut,
+        progress,
+    )
+}
+
+pub fn run_with(
     product: &Product,
-    source: &Source,
+    mut program: Box<dyn Read>,
+    sha256: &str,
+    size: u64,
     dir: &Path,
     shortcut: bool,
     progress: &Mutex<Progress>,
 ) -> Result<PathBuf, String> {
-    let result = run_inner(http, product, source, dir, shortcut, progress);
+    let result = run_inner(product, &mut program, sha256, size, dir, shortcut, progress);
     if let Err(e) = &result {
         set(progress, |p| {
             p.phase = "failed";
@@ -96,9 +78,10 @@ pub fn run(
 }
 
 fn run_inner(
-    http: &dyn Http,
     product: &Product,
-    source: &Source,
+    program: &mut dyn Read,
+    sha256: &str,
+    size: u64,
     dir: &Path,
     shortcut: bool,
     progress: &Mutex<Progress>,
@@ -108,35 +91,24 @@ fn run_inner(
     }
     set(progress, |p| {
         *p = Progress {
-            phase: "looking",
+            phase: "extracting",
+            total: size,
             ..Default::default()
         }
     });
-    let release = latest(http, product, source)?;
-    set(progress, |p| {
-        p.phase = "downloading";
-        p.version = release.version.clone();
-        p.total = release.size;
-    });
     std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let part = dir.join(format!(".{}.part", product.exe));
-    let hash = download(http, &release, &part, progress).inspect_err(|_| {
+    let hash = unpack(program, &part, progress).inspect_err(|_| {
         let _ = std::fs::remove_file(&part);
     })?;
     set(progress, |p| p.phase = "verifying");
-    if hash != release.sha256 {
+    if !hash.eq_ignore_ascii_case(sha256) {
         let _ = std::fs::remove_file(&part);
-        return Err(
-            "the downloaded file does not match the SHA-256 published with the release, so it was deleted and nothing was installed".into(),
-        );
+        return Err("the program does not match its SHA-256, so it was deleted and nothing was installed".into());
     }
     set(progress, |p| p.phase = "installing");
     let target = dir.join(&product.exe);
-    if target.exists() {
-        std::fs::remove_file(&target)
-            .map_err(|e| format!("could not replace {} (is it running? close it and retry): {e}", target.display()))?;
-    }
-    std::fs::rename(&part, &target).map_err(|e| format!("could not place {}: {e}", target.display()))?;
+    put_in_place(&part, &target)?;
     if shortcut {
         // A missing shortcut is not worth failing a finished install for.
         let _ = create_shortcut(product, &target);
@@ -148,23 +120,13 @@ fn run_inner(
     Ok(target)
 }
 
-/// Streams the file to `part`, counting what arrives, and returns its SHA-256 (lower-case hex).
-fn download(http: &dyn Http, release: &Release, part: &Path, progress: &Mutex<Progress>) -> Result<String, String> {
-    let response = http
-        .get(&release.url)
-        .map_err(|e| format!("could not download {}: {e}", release.name))?;
-    if !(200..300).contains(&response.status) {
-        return Err(format!("the download answered {}", response.status));
-    }
-    if let Some(len) = response.content_length {
-        set(progress, |p| p.total = len);
-    }
-    let mut body = response.body;
+/// Writes the program to `part`, counting what comes out, and returns its SHA-256 (lower-case hex).
+fn unpack(program: &mut dyn Read, part: &Path, progress: &Mutex<Progress>) -> Result<String, String> {
     let mut file = std::fs::File::create(part).map_err(|e| format!("could not write {}: {e}", part.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = body.read(&mut buf).map_err(|e| format!("the download was interrupted: {e}"))?;
+        let n = program.read(&mut buf).map_err(|e| format!("the setup file is damaged: {e}"))?;
         if n == 0 {
             break;
         }
@@ -175,6 +137,24 @@ fn download(http: &dyn Http, release: &Release, part: &Path, progress: &Mutex<Pr
     }
     file.flush().map_err(|e| e.to_string())?;
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Puts `part` in the place of `target`. An older copy is renamed aside first: a running program can be renamed but not deleted or overwritten
+/// (this is how the program updates itself), and the program removes the `.old` copy at its next start.
+fn put_in_place(part: &Path, target: &Path) -> Result<(), String> {
+    let old = PathBuf::from(format!("{}.old", target.display()));
+    if target.exists() {
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(target, &old).map_err(|e| format!("could not replace {}: {e}", target.display()))?;
+    }
+    if let Err(e) = std::fs::rename(part, target) {
+        if old.exists() {
+            let _ = std::fs::rename(&old, target);
+        }
+        return Err(format!("could not place {}: {e}", target.display()));
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -202,19 +182,21 @@ fn create_shortcut(_product: &Product, _target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Starts the installed program the way Explorer would (through the shell, so that its request for administrator rights shows the usual prompt).
-pub fn launch(path: &Path) -> Result<(), String> {
+/// Starts the installed program the way Explorer would (through the shell, so that its request for administrator rights shows the usual prompt),
+/// with `arg` when given.
+pub fn launch(path: &Path, arg: Option<&str>) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.display().to_string()])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", &path.display().to_string()]);
+        if let Some(a) = arg {
+            command.arg(a);
+        }
+        command.spawn().map(|_| ()).map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, arg);
         Err("the program only runs on Windows".into())
     }
 }
@@ -222,50 +204,9 @@ pub fn launch(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::HttpResponse;
-    use std::collections::HashMap;
-
-    struct Fake(HashMap<String, Vec<u8>>);
-    impl Http for Fake {
-        fn get(&self, url: &str) -> Result<HttpResponse, String> {
-            match self.0.get(url) {
-                Some(b) => Ok(HttpResponse {
-                    status: 200,
-                    content_length: Some(b.len() as u64),
-                    body: Box::new(std::io::Cursor::new(b.clone())),
-                }),
-                None => Ok(HttpResponse {
-                    status: 404,
-                    content_length: None,
-                    body: Box::new(std::io::empty()),
-                }),
-            }
-        }
-    }
 
     fn sha(b: &[u8]) -> String {
         Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
-    }
-
-    fn world(payload: &[u8], digest: &str) -> (Fake, Source, Product) {
-        let p = Product::embedded();
-        let name = format!("{}0.1.0.exe", p.asset_prefix);
-        let url = format!("{}0.1.0/{name}", p.download_prefix);
-        let manifest = format!(
-            r#"[{{"tag_name":"0.1.0","assets":[{{"name":"{name}","size":{},"digest":"sha256:{digest}","browser_download_url":"{url}"}}]}}]"#,
-            payload.len()
-        );
-        let mut m = HashMap::new();
-        m.insert("https://test.invalid/update.json".to_string(), manifest.into_bytes());
-        m.insert(url, payload.to_vec());
-        (
-            Fake(m),
-            Source {
-                manifest_url: Some("https://test.invalid/update.json".into()),
-                trusted_prefix: None,
-            },
-            p,
-        )
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -274,27 +215,29 @@ mod tests {
         d
     }
 
+    fn reader(b: &[u8]) -> Box<dyn Read> {
+        Box::new(std::io::Cursor::new(b.to_vec()))
+    }
+
     #[test]
-    fn installs_a_file_whose_hash_matches() {
-        let payload = b"MZ pretend program".to_vec();
-        let (http, source, product) = world(&payload, &sha(&payload));
-        let dir = temp("ok");
+    fn installs_the_embedded_program() {
+        let product = Product::embedded();
+        let dir = temp("embedded");
         let progress = Mutex::new(Progress::default());
-        let exe = run(&http, &product, &source, &dir, false, &progress).unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), payload);
+        let exe = run(&product, &dir, false, &progress).unwrap();
+        assert_eq!(sha(&std::fs::read(&exe).unwrap()), payload::SHA256);
         let p = progress.lock().unwrap();
-        assert_eq!((p.phase, p.done, p.version.as_str()), ("done", payload.len() as u64, "0.1.0"));
+        assert_eq!((p.phase, p.done), ("done", payload::size()));
         assert!(!dir.join(format!(".{}.part", product.exe)).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_wrong_hash_installs_nothing_and_cleans_up() {
-        let payload = b"tampered".to_vec();
-        let (http, source, product) = world(&payload, &"0".repeat(64));
+        let product = Product::embedded();
         let dir = temp("bad");
         let progress = Mutex::new(Progress::default());
-        let err = run(&http, &product, &source, &dir, false, &progress).unwrap_err();
+        let err = run_with(&product, reader(b"tampered"), &"0".repeat(64), 8, &dir, false, &progress).unwrap_err();
         assert!(err.contains("does not match"), "{err}");
         assert!(!dir.join(&product.exe).exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no partial file is left");
@@ -304,23 +247,31 @@ mod tests {
 
     #[test]
     fn replaces_an_older_install_and_refuses_a_relative_folder() {
-        let payload = b"new".to_vec();
-        let (http, source, product) = world(&payload, &sha(&payload));
+        let product = Product::embedded();
         let dir = temp("upgrade");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(&product.exe), b"old").unwrap();
         let progress = Mutex::new(Progress::default());
-        run(&http, &product, &source, &dir, false, &progress).unwrap();
-        assert_eq!(std::fs::read(dir.join(&product.exe)).unwrap(), payload);
-        assert!(run(&http, &product, &source, Path::new("relative/dir"), false, &progress).is_err());
+        run_with(&product, reader(b"new"), &sha(b"new"), 3, &dir, false, &progress).unwrap();
+        assert_eq!(std::fs::read(dir.join(&product.exe)).unwrap(), b"new");
+        assert!(!dir.join(format!("{}.old", product.exe)).exists(), "the old copy is removed");
+        assert!(run_with(&product, reader(b"x"), &sha(b"x"), 1, Path::new("relative/dir"), false, &progress).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_missing_manifest_says_so() {
+    fn a_damaged_setup_says_so() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("bad data"))
+            }
+        }
         let product = Product::embedded();
-        let http = Fake(HashMap::new());
-        let err = latest(&http, &product, &Source::default()).unwrap_err();
-        assert!(err.contains("404"), "{err}");
+        let dir = temp("broken");
+        let progress = Mutex::new(Progress::default());
+        let err = run_with(&product, Box::new(Broken), "0", 1, &dir, false, &progress).unwrap_err();
+        assert!(err.contains("damaged"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

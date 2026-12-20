@@ -16,9 +16,6 @@ pub struct Product {
     pub accent: String,
     pub exe: String,
     pub install_folder: String,
-    pub manifest_url: String,
-    pub download_prefix: String,
-    pub asset_prefix: String,
     pub requires: String,
     pub license_name: String,
     pub license_url: String,
@@ -54,10 +51,6 @@ impl Product {
         if install_folder.contains(['/', '\\']) || install_folder.starts_with('.') {
             return Err("product.json: \"installFolder\" must be a plain folder name".into());
         }
-        let download_prefix = s(&["downloadPrefix"])?;
-        if !download_prefix.starts_with("https://") {
-            return Err("product.json: \"downloadPrefix\" must start with https://".into());
-        }
         Ok(Product {
             id: s(&["id"])?,
             name: s(&["name"])?,
@@ -66,9 +59,6 @@ impl Product {
             accent,
             exe,
             install_folder,
-            manifest_url: s(&["manifestUrl"])?,
-            download_prefix,
-            asset_prefix: s(&["assetPrefix"])?,
             requires: s(&["requires"])?,
             license_name: s(&["license", "name"])?,
             license_url: s(&["license", "url"])?,
@@ -108,12 +98,7 @@ mod tests {
     #[test]
     fn a_bad_product_is_refused_with_the_field_named() {
         let good: Value = serde_json::from_str(EMBEDDED_JSON).unwrap();
-        for (field, value) in [
-            ("accent", "green"),
-            ("exe", "..\\evil.exe"),
-            ("installFolder", "a/b"),
-            ("downloadPrefix", "http://x/"),
-        ] {
+        for (field, value) in [("accent", "green"), ("exe", "..\\evil.exe"), ("installFolder", "a/b")] {
             let mut v = good.clone();
             v[field] = Value::String(value.into());
             let err = Product::parse(&v.to_string()).unwrap_err();
