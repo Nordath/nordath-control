@@ -13,6 +13,17 @@ const REPEAT: Duration = Duration::from_secs(600);
 /// How far it has to fall back before the danger is over (so that it does not flap at the limit).
 const CLEAR_BY: f32 = 5.0;
 
+/// A part that slows itself down when it is too hot: its name, its temperature, load and clock, and the temperature from which a slow clock under load
+/// is taken for throttling (not for power saving).
+const THROTTLE: [(&str, &str, &str, &str, f32); 2] = [
+    ("The processor", "cpu-temp", "cpu-load", "cpu-clock-max", 85.0),
+    ("The graphics card", "gpu0-temp", "gpu0-load", "gpu0-clock", 80.0),
+];
+/// Under this much load a slow clock is only the part saving power.
+const THROTTLE_LOAD: f32 = 70.0;
+/// A clock under this share of the fastest seen is slowed down.
+const THROTTLE_CLOCK: f32 = 0.85;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Alert {
     pub title: String,
@@ -40,6 +51,8 @@ impl Health {
 #[derive(Default)]
 pub struct Alerter {
     active: HashMap<String, Instant>,
+    /// The fastest clock seen for each part (by the clock's sensor id).
+    peak: HashMap<String, f32>,
 }
 
 impl Alerter {
@@ -81,6 +94,25 @@ impl Alerter {
                 title: "Nordath Control: dangerous temperature".into(),
                 text,
             }));
+        }
+        for (name, temp, load, clock, temp_min) in THROTTLE {
+            let find = |id: &str| sensors.iter().find(|s| s.id == id).map(|s| s.value);
+            let (Some(t), Some(l), Some(c)) = (find(temp), find(load), find(clock)) else {
+                continue;
+            };
+            let peak = self.peak.entry(clock.to_string()).or_insert(c);
+            *peak = peak.max(c);
+            let slowed = t >= temp_min && l >= THROTTLE_LOAD && c < *peak * THROTTLE_CLOCK;
+            let text = format!(
+                "{name} is slowing itself down to cool off ({t:.0}\u{b0}C, {c:.0} MHz instead of {:.0}). Work stays slow until the heat is dealt with: check the fans and the dust.",
+                *peak
+            );
+            out.extend(
+                self.check(now, &format!("throttle-{clock}"), f32::from(u8::from(slowed)), 1.0, 0.0, || Alert {
+                    title: "Nordath Control: a part is throttling".into(),
+                    text,
+                }),
+            );
         }
         for f in fans {
             let bad = health.get(&f.id).copied();
@@ -184,6 +216,42 @@ mod tests {
         assert_eq!(a.update(now, &[temp("gpu0-temp", 89.0)], &[], &none).len(), 1);
         assert!(a.update(now, &[temp("gpu0-memory-temp", 95.0)], &[], &none).is_empty());
         assert!(a.update(now, &[temp("board-vrm-temp", 99.0)], &[], &none).is_empty());
+    }
+
+    fn reading(id: &str, kind: Kind, value: f32) -> Sensor {
+        Sensor {
+            id: id.into(),
+            name: id.into(),
+            group: "x".into(),
+            kind,
+            value,
+        }
+    }
+
+    #[test]
+    fn a_hot_part_under_load_that_slows_down_is_throttling_and_an_idle_one_is_not() {
+        let mut a = Alerter::default();
+        let none = HashMap::new();
+        let now = Instant::now();
+        let cpu = |temp: f32, load: f32, mhz: f32| {
+            vec![
+                reading("cpu-temp", Kind::Temp, temp),
+                reading("cpu-load", Kind::Load, load),
+                reading("cpu-clock-max", Kind::Mhz, mhz),
+            ]
+        };
+        // at full speed, hot and loaded: fine, and the speed is remembered
+        assert!(a.update(now, &cpu(86.0, 95.0, 5200.0), &[], &none).is_empty());
+        // the same heat and load with the clock fallen to 3800: throttling, said once
+        let out = a.update(now, &cpu(88.0, 95.0, 3800.0), &[], &none);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].text.contains("The processor") && out[0].text.contains("3800"));
+        assert!(a.update(now, &cpu(88.0, 95.0, 3700.0), &[], &none).is_empty());
+        // cool, or idle: a slow clock is only power saving
+        let mut b = Alerter::default();
+        b.update(now, &cpu(60.0, 95.0, 5200.0), &[], &none);
+        assert!(b.update(now, &cpu(70.0, 95.0, 3000.0), &[], &none).is_empty());
+        assert!(b.update(now, &cpu(88.0, 10.0, 800.0), &[], &none).is_empty());
     }
 
     #[test]

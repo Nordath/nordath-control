@@ -380,10 +380,6 @@ impl Hardware for System {
         out
     }
 
-    fn processes(&self) -> Vec<String> {
-        super::extra::processes()
-    }
-
     fn facts(&self) -> Vec<super::Fact> {
         let mut out = self.extra.lock().unwrap().facts();
         if let Some(nvml) = &self.nvml {

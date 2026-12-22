@@ -239,11 +239,6 @@ pub trait Hardware: Send + Sync {
         Vec::new()
     }
 
-    /// The file names of the programs that are running (lower case); only asked for when a rule needs it.
-    fn processes(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     /// Gives every fan back to its device. Called when Nordath Control ends, so that nothing is left at a speed nobody is watching.
     fn restore(&self);
 }

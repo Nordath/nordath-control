@@ -7,6 +7,7 @@ function h(tag, props, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
     if (k === 'class') el.className = v;
+    else if (k === 'style') Object.assign(el.style, v); // through the DOM: the page's policy refuses a style attribute
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (v === true) el.setAttribute(k, '');
     else if (v !== false && v != null) el.setAttribute(k, v);
@@ -40,6 +41,7 @@ const ICONS = {
   "maintenance": "<path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\" />",
   "locate": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"22\" x2=\"18\" y1=\"12\" y2=\"12\" /><line x1=\"6\" x2=\"2\" y1=\"12\" y2=\"12\" /><line x1=\"12\" x2=\"12\" y1=\"6\" y2=\"2\" /><line x1=\"12\" x2=\"12\" y1=\"22\" y2=\"18\" />",
   "northstar": "<path d=\"M12 2l1.7 7.3L20 12l-6.3 2.7L12 22l-1.7-7.3L4 12l6.3-2.7z\" />",
+  "arrow": "<path d=\"M5 12h14\" /><path d=\"m12 5 7 7-7 7\" />",
   "ignore": "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.8 10.8 0 0 1-1.444 2.49\" /><path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\" /><path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\" /><path d=\"m2 2 20 20\" />",
   "watch": "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\" /><circle cx=\"12\" cy=\"12\" r=\"3\" />",
   "tune": "<path d=\"M10 5H3\" /><path d=\"M12 19H3\" /><path d=\"M14 3v4\" /><path d=\"M16 17v4\" /><path d=\"M21 12h-9\" /><path d=\"M21 19h-5\" /><path d=\"M21 5h-7\" /><path d=\"M8 10v4\" /><path d=\"M8 12H3\" />"
@@ -64,7 +66,7 @@ const PAGES = [
   { id: 'network', label: 'Network' },
   { id: 'board', label: 'Motherboard', sub: 'Temperatures, voltages and the power the PC draws.' },
   { id: 'settings', label: 'Settings', group: 'App', sub: 'How Nordath Control starts, when it warns you, and which fan profile goes with which program.' },
-  { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter than it used to be at the same load?' },
+  { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter, or a fan slower, than it used to be at the same load?' },
   { id: 'check', label: 'Self-check', sub: 'What works on this PC, what does not, and what to do about it.' },
   { id: 'mcp', label: 'MCP', sub: 'Let an AI assistant read your sensors and drive your fans and lights.' },
 ];
@@ -178,6 +180,15 @@ function heat(el, s) {
 function fanName(f) {
   return f.count > 1 ? `${f.name} X${f.count}` : f.name;
 }
+// the same for the page: the number of fans is a mark of its own, easy to see
+// the number and colour of a header, the same in the list and in the case layout (none for the graphics card and the pump, which are not placed)
+function fanDot(f) {
+  const i = state.fans.filter((x) => x.controllable && !x.pump && x.zone !== 'gpu').findIndex((x) => x.id === f.id);
+  return i < 0 ? h('span', { class: 'dotn none', title: 'Not placed in the case layout' }) : h('span', { class: 'dotn', style: { background: TINTS[i % TINTS.length] } }, String(i + 1));
+}
+function fanLabel(f) {
+  return h('span', { class: 'fanlabel' }, f.name, f.count > 1 ? h('span', { class: 'xn' }, 'X' + f.count) : null);
+}
 
 function fanText(f) {
   const bad = f.health === 'stalled' ? '⚠ ' : f.health === 'weak' ? '⚠ ' : '';
@@ -277,7 +288,7 @@ function reading(label, fmt, actions) {
   const val = h('span', { class: 'val' }, '-');
   const g = fmt ? graph(fmt) : null;
   // one line: the name, its buttons (a fan), the graph that takes the room left, the value
-  const row = h('div', { class: 'reading' }, h('span', { class: 'label', title: label }, label), actions, g ? g.el : h('span', { class: 'fill' }), val);
+  const row = h('div', { class: 'reading' }, h('span', { class: 'label', title: typeof label === 'string' ? label : label.textContent }, label), actions, g ? g.el : h('span', { class: 'fill' }), val);
   return { row, val, g };
 }
 
@@ -311,7 +322,8 @@ function fanActions(f) {
     box.append(b);
   }
   // a fan that reads nothing may be an empty header: the player can say they do not want to hear about it
-  const ig = h('button', { class: 'btn small ignorebtn', hidden: !(f.rpm === 0 || f.ignored), onclick: () => api('/api/fan/ignore', { id: f.id, ignore: !(state.fans.find((x) => x.id === f.id) || {}).ignored }) }, icon('ignore'), 'Ignore');
+  const ig = h('button', { class: 'btn small eye ignorebtn' + (f.ignored ? '' : ' on'), 'data-state': String(!!f.ignored), 'aria-label': f.ignored ? 'Watch ' + f.name : 'Stop watching ' + f.name, onclick: () => api('/api/fan/ignore', { id: f.id, ignore: !(state.fans.find((x) => x.id === f.id) || {}).ignored }) }, icon(f.ignored ? 'ignore' : 'watch'));
+  ig.title = f.ignored ? 'Not watched: click to warn me about this fan again' : 'Watched: click to stop warning me about this fan';
   box.append(ig);
   return box;
 }
@@ -352,6 +364,8 @@ function profileBar() {
   };
   for (const b of p.builtin) bar.append(chip(b.key, b.name, false));
   for (const n of p.own) bar.append(chip(n, n, true));
+  // fans set one by one belong to no profile: say so, rather than leave none selected
+  if (!p.current && !running) bar.append(h('span', { class: 'chip on', title: 'The fans are set one by one' }, 'Custom'));
   const name = h('input', { type: 'text', maxlength: 40, placeholder: 'Name', 'aria-label': 'Name of the profile' });
   const save = h('button', { class: 'btn', onclick: async () => { if (name.value.trim()) { await api('/api/profile', { action: 'save', name: name.value.trim() }); name.value = ''; } } }, 'Save these speeds');
   bar.append(h('span', { class: 'psave' }, name, save));
@@ -372,7 +386,7 @@ function smartCard() {
   if (S.running) {
     actions.append(h('button', { class: 'btn', onclick: () => { benchHidden = false; renderOverlay(); } }, 'Show the details'), h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'cancel' }) }, 'Stop the benchmark'));
   } else {
-    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { if (confirm(`The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile. Start it?`)) api('/api/smart', { action: 'start' }); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
+    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { const go = () => { if (confirm(`The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile. Start it?`)) api('/api/smart', { action: 'start' }); }; const n = unplacedFans(); if (!n) return go(); local = { title: 'Some fans are not placed', text: `${n} of your fans ${n === 1 ? 'is' : 'are'} not placed in the case layout yet. Smart uses where the fans are to share the cooling between them, so placing every fan (Fans page, Case layout) gives better accuracy, better temperatures and less noise. You can place them first or start the benchmark anyway.`, buttons: [{ label: 'Start anyway', run: go }, { label: 'Place them first', run: () => { document.querySelector('.layout')?.scrollIntoView({ behavior: 'smooth' }); } }] }; renderOverlay(); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
     actions.append(run);
     if (S.made) actions.append(h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'forget' }) }, 'Forget it'));
   }
@@ -397,7 +411,36 @@ function smartCard() {
     status.textContent = lines.join(' ');
   };
   update();
+  const past = benchHistory();
+  if (past) card.append(past);
   return { el: card, update };
+}
+
+// the benchmarks made so far on one chart (the cooling at each fan speed: lower is better), and what changed since the one before
+function benchHistory() {
+  const runs = state.benchRuns || [];
+  if (!runs.length) return null;
+  const W = 560, H = 170, L = 44, B = 22, T = 10, R = 12;
+  const rs = runs.flatMap((r) => r.resistance.map((p) => p[1]));
+  const lo = Math.min(...rs) * 0.9, hi = Math.max(...rs) * 1.05;
+  const x = (p) => L + (p / 100) * (W - L - R), y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  const chart = svg('svg', { viewBox: `0 0 ${W} ${H}`, class: 'benchchart', role: 'img', 'aria-label': 'Cooling at each fan speed, one line for each benchmark' });
+  for (const p of [30, 55, 100]) chart.append(svg('text', { x: x(p), y: H - 6, 'text-anchor': 'middle', class: 'ax' }, document.createTextNode(p + '%')));
+  chart.append(svg('text', { x: 4, y: T + 10, class: 'ax' }, document.createTextNode(hi.toFixed(2))), svg('text', { x: 4, y: H - B, class: 'ax' }, document.createTextNode(lo.toFixed(2))));
+  runs.forEach((r, i) => {
+    const last = i === runs.length - 1;
+    chart.append(svg('polyline', { fill: 'none', stroke: last ? '#f2a065' : '#a9a497', 'stroke-width': last ? 2.5 : 1.5, 'stroke-opacity': last ? 1 : 0.35 + 0.4 * (i / runs.length), points: r.resistance.map(([p, v]) => `${x(p)},${y(v)}`).join(' ') }));
+  });
+  const at = (r, p) => { const pts = r.resistance; if (p <= pts[0][0]) return pts[0][1]; for (let i = 1; i < pts.length; i++) if (p <= pts[i][0]) return pts[i - 1][1] + ((pts[i][1] - pts[i - 1][1]) * (p - pts[i - 1][0])) / (pts[i][0] - pts[i - 1][0]); return pts[pts.length - 1][1]; };
+  let note = 'This is the first benchmark kept. After a change (a new case layout, cleaning the dust, a new fan), run it again to see what it did.';
+  if (runs.length > 1) {
+    const a = runs[runs.length - 2], b = runs[runs.length - 1];
+    const change = (at(b, 55) / at(a, 55) - 1) * 100;
+    const verdict = Math.abs(change) < 3 ? 'about the same as' : change < 0 ? `${Math.abs(change).toFixed(0)}% better than` : `${change.toFixed(0)}% worse than`;
+    note = `At 55% fans the cooling is ${verdict} the benchmark of ${a.made}` + (a.placed !== b.placed ? ` (then ${a.placed} fans were placed in the case layout, now ${b.placed}).` : '.');
+  }
+  return h('div', { class: 'benchhist' }, h('div', { class: 'plabel' }, 'Benchmarks made'), chart,
+    h('p', { class: 'smartline' }, note), h('p', { class: 'hint2' }, 'Degrees per watt of processor power at each fan speed: the lower the line, the better the cooling. ' + runs.map((r) => r.made).join(', ') + '.'));
 }
 
 // ---------- the live parts of a page: rows and graphs that are patched on every update
@@ -424,12 +467,12 @@ function patchLive(live) {
       item.ref.row.classList.toggle('ignored', !!f.ignored);
       const ig = item.ref.row.querySelector('.ignorebtn');
       if (ig) {
-        ig.hidden = !(f.rpm === 0 || f.ignored);
         if (ig.dataset.state !== String(!!f.ignored)) {
           ig.dataset.state = String(!!f.ignored);
-          ig.replaceChildren(icon(f.ignored ? 'watch' : 'ignore'), f.ignored ? 'Watch' : 'Ignore');
+          ig.replaceChildren(icon(f.ignored ? 'ignore' : 'watch'));
+          ig.classList.toggle('on', !f.ignored);
         }
-        ig.title = f.ignored ? 'Warn me about this fan again' : 'This fan reads 0 RPM. Do not warn me about it (an empty header, a fan that is out)';
+        ig.title = f.ignored ? 'Not watched: click to warn me about this fan again' : 'Watched: click to stop warning me about this fan';
       }
       item.ref.g.draw(history.get('fan:' + f.id) || [], 'zero');
     }
@@ -486,102 +529,410 @@ function dashboard(root) {
   const L = livePage(root);
   const S = state;
   const temps = S.sensors.filter((s) => s.kind === 'temp' && ['cpu-temp', 'liquid-temp'].includes(s.id) || /^gpu\d+-temp$/.test(s.id) || /^drive\d+-temp$/.test(s.id));
-  const usage = ['cpu-load', 'ram-load', 'disk-active'].map(L.by).concat(S.sensors.filter((s) => /^gpu\d+-load$/.test(s.id)));
-  const rates = ['net-down', 'net-up'].map(L.by);
   const power = S.sensors.filter((s) => s.id === 'total-power' || /^(cpu-power|gpu\d+-power)$/.test(s.id));
-  const fanItem = (f) => ({ ref: reading(fanName(f), fanFmt(f)), fan: f.id });
-  const fans = S.fans.map(fanItem);
-  L.live.push(...fans);
-  const fanSection = fans.length ? section('Fans', fans.map((i) => i.ref)) : null;
-  root.append(...[driverCard(), L.rows('Temperature', temps), L.rows('Usage', usage, (s) => (s.id === 'disk-active' ? 'Disk activity' : readingName(s))), L.rows('Power', power), L.rows('Network', rates), fanSection].filter(Boolean));
+  // the usage of each part as a big graph, with a link to the page of that part
+  const linked = (el, to, label) => {
+    if (el) el.querySelector('.hhead').insertBefore(h('a', { class: 'hlink', href: '#' + to, title: label + ' page' }, label, icon('arrow')), el.querySelector('.val'));
+    return el;
+  };
+  const gpu = S.sensors.find((s) => /^gpu\d+-load$/.test(s.id));
+  const usage = [
+    linked(L.hero(L.by('cpu-load'), 'Processor'), 'processor', 'Processor'),
+    linked(L.hero(gpu, 'Graphics card'), 'graphics', 'Graphics card'),
+    linked(L.hero(L.by('ram-load'), 'Memory'), 'memory', 'Memory'),
+    linked(L.hero(L.by('disk-active'), 'Disk activity'), 'storage', 'Storage'),
+    linked(L.hero(L.by('net-down'), 'Network receive'), 'network', 'Network'),
+    linked(L.hero(L.by('net-up'), 'Network send'), 'network', 'Network'),
+  ];
+  root.append(...[driverCard(), L.heroes(usage), L.rows('Temperature', temps), L.rows('Power', power)].filter(Boolean));
   return () => patchLive(L.live);
 }
 
 // ---------- the fans: the profiles, Smart cooling and every fan
-// ---------- where the fans are in the case
-const FACES = [['front', 'Front'], ['rear', 'Rear'], ['top', 'Top'], ['bottom', 'Bottom'], ['left', 'Left side'], ['right', 'Right side']];
-const CASES = [['tower', 'Tower'], ['fishtank', 'Fishtank (panoramic glass)'], ['open', 'Open frame']];
-const MOUNTS = [['horizontal', 'Flat on the board'], ['vertical', 'Vertical, on a riser'], ['none', 'No graphics card']];
-const MAX_FANS_PER_HEADER = 8;
+// ---------- where the fans are in the case: a 3D view the fans are dropped into
+// The case turns with the mouse; each fan of each header is a chip below the view, to drag onto one of the case's places. The places, the tilt of the
+// fans that are angled and where the processor and the card sit come from the program (`/api/state`, `layout.case`).
+const view = { yaw: -0.7, pitch: 0.42 }; // kept between the page's redraws
+const TINTS = ['#f2a065', '#d0cabc', '#3d8b58', '#c9922a', '#7fa8c9', '#d9705e', '#a9a497', '#c08adf'];
+const MOUNTS = [['horizontal', 'Flat on the board'], ['vertical', 'Upright, on a riser'], ['none', 'No graphics card']];
+const FAN_R = 0.5; // a 120 mm fan, in the case's units
+let layoutSelected = null; // the place of the fan whose choices are shown
 
-// the case seen from the side: front on the left, the rear on the right, and each fan with the way its air runs
-function layoutDrawing(d, kind) {
-  const W = 420, H = 250, X0 = 24, Y0 = 18, CW = 372, CH = 200;
-  const px = (x) => X0 + x * CW;
-  const py = (y) => Y0 + (1 - y) * CH;
-  const out = svg('svg', { class: 'caseview', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'The case seen from the side, with its fans and the way their air runs' });
-  out.append(svg('rect', { class: 'shell' + (kind === 'open' ? ' open' : ''), x: X0, y: Y0, width: CW, height: CH }));
-  if (kind === 'fishtank') out.append(svg('rect', { class: 'glass', x: X0 + 6, y: Y0 + 6, width: CW - 12, height: CH - 12 }));
-  const label = (x, y, text, cls) => { const t = svg('text', { x, y, class: cls || 'lbl', 'text-anchor': 'middle' }); t.textContent = text; return t; };
-  out.append(label(X0 + 18, H - 6, 'Front'), label(X0 + CW - 12, H - 6, 'Rear'));
-  const cpu = d.cpu;
-  out.append(svg('rect', { class: 'part', x: px(cpu[0]) - 14, y: py(cpu[1]) - 14, width: 28, height: 28 }), label(px(cpu[0]), py(cpu[1]) + 4, 'CPU', 'lbl on'));
-  if (d.gpu) out.append(svg('rect', { class: 'part', x: px(d.gpu[0]) - 46, y: py(d.gpu[1]) - 9, width: 92, height: 18 }), label(px(d.gpu[0]), py(d.gpu[1]) + 4, 'GPU', 'lbl on'));
-  const arrow = (x, y, dx, dy, cls) => {
-    const L = 38;
-    out.append(svg('line', { class: cls, x1: x - dx * L / 2, y1: y - dy * L / 2, x2: x + dx * L / 2, y2: y + dy * L / 2 }));
-    const tip = [x + dx * L / 2, y + dy * L / 2];
-    const side = [-dy, dx];
-    out.append(svg('polygon', { class: cls + ' head', points: [tip, [tip[0] - dx * 11 + side[0] * 6, tip[1] - dy * 11 + side[1] * 6], [tip[0] - dx * 11 - side[0] * 6, tip[1] - dy * 11 - side[1] * 6]].map((p) => p.join(',')).join(' ') }));
-  };
-  const names = [...new Set(d.fans.map((f) => f.header))];
-  for (const f of d.fans) {
-    const x = px(f.face === 'left' || f.face === 'right' ? f.aim : f.x), y = py(f.face === 'left' || f.face === 'right' ? 0.45 : f.y);
-    const sign = f.flow === 'intake' ? 1 : -1;
-    const cls = 'air ' + f.flow;
-    if (f.face === 'left' || f.face === 'right') {
-      // a side fan: its stream crosses the view, shown as a ring with a dot (toward the viewer) or a cross (away)
-      const toward = (f.face === 'left') !== (f.flow === 'intake');
-      out.append(svg('circle', { class: cls + ' ring', cx: x, cy: y, r: 13 }), toward ? svg('circle', { class: cls + ' head', cx: x, cy: y, r: 3 }) : svg('path', { class: cls, d: `M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}` }));
-    } else {
-      out.append(svg('circle', { class: 'fanbody', cx: x, cy: y, r: 9 }));
-      arrow(x, y, f.dx * sign, -f.dy * sign, cls);
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit3 = (a) => { const l = Math.hypot(...a) || 1; return a.map((v) => v / l); };
+
+// draws the case in WebGL, from where the mouse has turned it; `ui` is { drag, hover }, and `placed` maps a place to the fan in it. Everything solid goes
+// through the depth buffer, so parts never show through one another; glass and the board are drawn after it, back to front.
+function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
+  const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
+  const octx = overlay.getContext('2d');
+  canvas.hits = [];
+  if (!gl) return { render() { octx.fillStyle = '#a9a497'; octx.font = '14px sans-serif'; octx.fillText('This window cannot draw in 3D (WebGL is off).', 20, 30); }, nearest: () => undefined };
+  const [D, H, W] = cs.dims;
+  const fx = lay.frontRight ? -1 : 1; // the front on the right of the view: the picture is mirrored
+  // the view looks along +z with +x going left, so x is negated to keep the front on the left by default
+  const world = (x, y, z) => [-(x - 0.5) * D * fx, (y - 0.5) * H, (z - 0.5) * W];
+  const dirw = (d) => [-d[0] * fx, d[1], d[2]];
+  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'attribute vec3 p;attribute vec3 n;attribute vec4 c;uniform mat4 m;varying vec3 vn;varying vec4 vc;void main(){vn=n;vc=c;gl_Position=m*vec4(p,1.0);}'));
+  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, 'precision mediump float;varying vec3 vn;varying vec4 vc;uniform vec3 L;uniform float unlit;void main(){float k=unlit>0.5?1.0:0.42+0.58*abs(dot(normalize(vn),L));gl_FragColor=vec4(vc.rgb*k,vc.a);}'));
+  gl.bindAttribLocation(prog, 0, 'p'); gl.bindAttribLocation(prog, 1, 'n'); gl.bindAttribLocation(prog, 2, 'c');
+  gl.linkProgram(prog); gl.useProgram(prog);
+  const uM = gl.getUniformLocation(prog, 'm'), uL = gl.getUniformLocation(prog, 'L'), uU = gl.getUniformLocation(prog, 'unlit');
+  const buf = gl.createBuffer();
+
+  const rgb = (r, g, b, a) => [r / 255, g / 255, b / 255, a == null ? 1 : a];
+  const hexc = (s, a) => rgb(parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16), a);
+  const vtx = (a, p, n, c) => a.push(p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], c[3]);
+  const quad = (a, p0, p1, p2, p3, n, c) => { vtx(a, p0, n, c); vtx(a, p1, n, c); vtx(a, p2, n, c); vtx(a, p0, n, c); vtx(a, p2, n, c); vtx(a, p3, n, c); };
+  // a block along three perpendicular axes, `h` the half sizes
+  const obox = (a, c, ax, h, col) => {
+    for (let i = 0; i < 3; i++) {
+      const j = (i + 1) % 3, k = (i + 2) % 3;
+      for (const s of [-1, 1]) {
+        const n = mul(ax[i], s), ctr = add(c, mul(n, h[i]));
+        const A = mul(ax[j], h[j]), B = mul(ax[k], h[k]);
+        quad(a, sub(sub(ctr, A), B), sub(add(ctr, A), B), add(add(ctr, A), B), add(sub(ctr, A), B), n, col);
+      }
     }
-    out.append(label(x, y - 14, String(names.indexOf(f.header) + 1)));
-  }
-  return out;
+  };
+  const AX = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const block = (a, c, h, col) => obox(a, c, AX, h, col);
+  const perp = (n) => { const r = Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]; const u = unit3(cross(n, r)); return [u, cross(n, u)]; };
+  const ring = (a, c, u, v, n, r0, r1, col, off, segs) => {
+    const o = add(c, mul(n, off));
+    for (let i = 0; i < segs; i++) {
+      const t0 = (i / segs) * 2 * Math.PI, t1 = ((i + 1) / segs) * 2 * Math.PI;
+      const at = (t, r) => add(o, add(mul(u, Math.cos(t) * r), mul(v, Math.sin(t) * r)));
+      if (r0 <= 0) { vtx(a, o, n, col); vtx(a, at(t0, r1), n, col); vtx(a, at(t1, r1), n, col); } else quad(a, at(t0, r0), at(t1, r0), at(t1, r1), at(t0, r1), n, col);
+    }
+  };
+  const line = (a, p, q, col) => { vtx(a, p, [0, 1, 0], col); vtx(a, q, [0, 1, 0], col); };
+  const circle = (a, c, u, v, r, col) => { for (let i = 0; i < 32; i++) { const t0 = (i / 32) * 2 * Math.PI, t1 = ((i + 1) / 32) * 2 * Math.PI; line(a, add(c, add(mul(u, Math.cos(t0) * r), mul(v, Math.sin(t0) * r))), add(c, add(mul(u, Math.cos(t1) * r), mul(v, Math.sin(t1) * r))), col); } };
+
+  const render = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    for (const c of [canvas, overlay]) if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+    // the camera
+    const dist = Math.max(D, H, W) * 2.6, fov = 0.52;
+    const eye = [dist * Math.cos(view.pitch) * Math.sin(view.yaw), dist * Math.sin(view.pitch), -dist * Math.cos(view.pitch) * Math.cos(view.yaw)];
+    const f = unit3(mul(eye, -1)), r = unit3(cross(f, [0, 1, 0])), up = cross(r, f);
+    const view4 = [r[0], up[0], -f[0], 0, r[1], up[1], -f[1], 0, r[2], up[2], -f[2], 0, -dot(r, eye), -dot(up, eye), dot(f, eye), 1];
+    const t = 1 / Math.tan(fov / 2), asp = w / h, nr = 1, fr = dist * 4;
+    const proj = [t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (fr + nr) / (nr - fr), -1, 0, 0, (2 * fr * nr) / (nr - fr), 0];
+    const mvp = new Array(16).fill(0);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) mvp[j * 4 + i] += proj[k * 4 + i] * view4[j * 4 + k];
+    const toScreen = (p) => {
+      const x = mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12], y = mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13], wv = mvp[3] * p[0] + mvp[7] * p[1] + mvp[11] * p[2] + mvp[15];
+      return [(x / wv * 0.5 + 0.5) * w, (1 - (y / wv * 0.5 + 0.5)) * h, wv];
+    };
+    const col = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+    const SOLID = [], GLASS = [], LINES = [], later = [];
+    const hits = [];
+    const tint = (hd) => TINTS[headers.indexOf(hd) % TINTS.length];
+
+    // the floor: a soft shadow
+    later.push({ p: [0, -H / 2 - 0.3, 0], big: 1, draw: (a) => ring(a, [0, -H / 2 - 0.3, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0], 0, Math.max(D, W) * 0.72, rgb(0, 0, 0, 0.45), 0, 40) });
+    // the frame, the feet and the panels
+    const fr3 = 0.03, cs3 = [D / 2, H / 2, W / 2];
+    for (const sy of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [0, sy * cs3[1], sz * cs3[2]], [cs3[0], fr3, fr3], rgb(120, 124, 122));
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * cs3[0], 0, sz * cs3[2]], [fr3, cs3[1], fr3], rgb(120, 124, 122));
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) block(SOLID, [sx * cs3[0], sy * cs3[1], 0], [fr3, fr3, cs3[2]], rgb(120, 124, 122));
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * D * 0.4, -H / 2 - 0.12, sz * W * 0.4], [0.14, 0.12, 0.14], rgb(40, 43, 41));
+    const panel = (name, ctr, ax, hs, n, glass) => {
+      const [u, v] = ax;
+      const A = mul(u, hs[0] * 0.995), B = mul(v, hs[1] * 0.995);
+      later.push({ p: ctr, draw: (a) => quad(a, sub(sub(ctr, A), B), sub(add(ctr, A), B), add(add(ctr, A), B), add(sub(ctr, A), B), n, glass ? rgb(190, 210, 222, 0.085) : rgb(46, 52, 49, 0.3)) });
+      if (!glass && (name === 'front' || name === 'rear')) for (let i = -6; i <= 6; i++) line(LINES, add(sub(ctr, A), mul(B, i / 6)), add(add(ctr, A), mul(B, i / 6)), rgb(255, 255, 255, 0.08));
+    };
+    const gl2 = new Set(cs.glass);
+    const fSide = world(0, 0.5, 0.5)[0] > 0 ? 1 : -1; // the sign on xg of the front
+    panel('front', [fSide * D / 2, 0, 0], [[0, 0, 1], [0, 1, 0]], [W / 2, H / 2], [fSide, 0, 0], gl2.has('front'));
+    panel('rear', [-fSide * D / 2, 0, 0], [[0, 0, 1], [0, 1, 0]], [W / 2, H / 2], [-fSide, 0, 0], gl2.has('rear'));
+    panel('top', [0, H / 2, 0], [[1, 0, 0], [0, 0, 1]], [D / 2, W / 2], [0, 1, 0], gl2.has('top'));
+    panel('bottom', [0, -H / 2, 0], [[1, 0, 0], [0, 0, 1]], [D / 2, W / 2], [0, -1, 0], false);
+    panel('left', [0, 0, -W / 2], [[1, 0, 0], [0, 1, 0]], [D / 2, H / 2], [0, 0, -1], gl2.has('left'));
+    panel('right', [0, 0, W / 2], [[1, 0, 0], [0, 1, 0]], [D / 2, H / 2], [0, 0, 1], gl2.has('right'));
+
+    // the motherboard stands against the right panel; the processor, its cooler and the memory are in front of it, the card in front of those
+    const bz = (0.9 - 0.5) * W, bf = bz - 0.04; // the board's centre and the face the parts sit on
+    later.push({ p: [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], draw: (a) => block(a, [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], [D * 0.27, H * 0.35, 0.04], rgb(34, 46, 41, 0.62)) });
+    const cp = world(cs.cpu[0], cs.cpu[1], 0.5);
+    block(SOLID, [cp[0], cp[1], bf - 0.2], [0.31, 0.31, 0.16], rgb(128, 132, 130));
+    const cooler = [cp[0], cp[1], bf - 0.4 - 0.07];
+    fanModel(SOLID, cooler, [0, 0, -1], 0.26, '#5e6663');
+    // the memory sits on the front side of the processor
+    for (const dx of [0.8, 1.0, 1.2]) block(SOLID, [cp[0] + fSide * dx, cp[1], bf - 0.1], [0.05, 0.55, 0.1], rgb(20, 22, 21));
+    block(SOLID, [world(0.88, 0.09, 0.5)[0], (0.09 - 0.5) * H, 0], [D * 0.11, H * 0.07, W * 0.28], rgb(26, 28, 27));
+    if (lay.gpu !== 'none') {
+      if (lay.gpu === 'vertical') {
+        const g = [world(cs.gpu.vertical[0], cs.gpu.vertical[1], 0.5)[0], (cs.gpu.vertical[1] - 0.5) * H, -W / 2 + 0.42];
+        block(SOLID, g, [1.05, 0.45, 0.14], rgb(70, 76, 72));
+        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1], g[2] - 0.14], [0, 0, -1], 0.31, '#8a8f8c'));
+      } else {
+        const g = [world(cs.gpu.horizontal[0], cs.gpu.horizontal[1], 0.5)[0], (cs.gpu.horizontal[1] - 0.5) * H, bf - 0.5];
+        block(SOLID, g, [1.05, 0.16, 0.45], rgb(70, 76, 72));
+        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1] - 0.16, g[2]], [0, -1, 0], 0.31, '#8a8f8c'));
+      }
+    }
+
+    // the places and the fans
+    const R = FAN_R;
+    for (const sl of cs.slots) {
+      const c = world(sl.x, sl.y, sl.z), n = dirw(sl.dir);
+      const here = placed.get(sl.id), target = ui.hover === sl.id;
+      const [u, v] = perp(n);
+      if (here) {
+        const tn = tint(here.header), flow = here.p.flow === 'intake' ? 1 : -1;
+        fanModel(SOLID, c, n, R, tn);
+        // the air, in the way the fan faces or out the other way
+        const a = sub(c, mul(n, flow * 0.15)), b = add(c, mul(n, flow * 1.05));
+        const colr = flow === 1 ? rgb(242, 160, 101) : rgb(201, 196, 182), dir = unit3(sub(b, a));
+        const [pu, pv] = perp(dir);
+        obox(SOLID, mul(add(a, b), 0.5), [pu, pv, dir], [0.03, 0.03, (dist3(a, b) - 0.25) / 2], colr);
+        const tip = b, bs = sub(b, mul(dir, 0.28));
+        for (let i = 0; i < 4; i++) { const t0 = (i / 4) * 2 * Math.PI, t1 = ((i + 1) / 4) * 2 * Math.PI; const p0 = add(bs, add(mul(pu, Math.cos(t0) * 0.1), mul(pv, Math.sin(t0) * 0.1))), p1 = add(bs, add(mul(pu, Math.cos(t1) * 0.1), mul(pv, Math.sin(t1) * 0.1))); vtx(SOLID, tip, dir, colr); vtx(SOLID, p0, dir, colr); vtx(SOLID, p1, dir, colr); }
+        if (layoutSelected === sl.id) circle(LINES, c, u, v, R * 1.35, hexc('#f2a065'));
+      } else {
+        later.push({ p: c, draw: (a) => ring(a, c, u, v, n, 0, R, target ? rgb(242, 160, 101, 0.4) : rgb(255, 255, 255, 0.07), 0, 28) });
+        circle(LINES, c, u, v, R, target ? hexc('#f2a065') : rgb(150, 146, 136, 0.7));
+        for (const [i, j] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) { const k = (i === 1 && j === 1) ? [-1, 1] : (i === -1 && j === 1) ? [-1, -1] : (i === -1 && j === -1) ? [1, -1] : [1, 1]; line(LINES, add(c, add(mul(u, i * R * 1.13), mul(v, j * R * 1.13))), add(c, add(mul(u, k[0] * R * 1.13), mul(v, k[1] * R * 1.13))), target ? hexc('#f2a065') : rgb(150, 146, 136, 0.5)); }
+      }
+      const s = toScreen(c), s2 = toScreen(add(c, mul(u, R)));
+      hits.push({ slot: sl, x: s[0], y: s[1], r: Math.max(Math.hypot(s2[0] - s[0], s2[1] - s[1]), 16) });
+    }
+    canvas.hits = hits;
+    later.sort((a, b) => dist3(b.p, eye) - dist3(a.p, eye)).forEach((l) => l.draw(GLASS));
+
+    // draw
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.039, 0.043, 0.039, 1); gl.clearDepth(1); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.uniformMatrix4fv(uM, false, new Float32Array(mvp));
+    const lt = unit3(add(add(mul(r, -0.5), mul(up, 0.85)), mul(f, -0.6)));
+    gl.uniform3f(uL, lt[0], lt[1], lt[2]);
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    for (const [loc, size, off] of [[0, 3, 0], [1, 3, 12], [2, 4, 24]]) { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 40, off); }
+    const run = (arr, mode, unlit, blend) => {
+      if (!arr.length) return;
+      gl.uniform1f(uU, unlit ? 1 : 0);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.DYNAMIC_DRAW);
+      if (blend) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); } else { gl.disable(gl.BLEND); gl.depthMask(true); }
+      gl.drawArrays(mode, 0, arr.length / 10);
+    };
+    run(SOLID, gl.TRIANGLES, false, false);
+    run(LINES, gl.LINES, true, true);
+    run(GLASS, gl.TRIANGLES, false, true);
+
+    // the writing on top: which end is which, the parts and the number of each fan
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.clearRect(0, 0, w, h);
+    octx.textAlign = 'center';
+    const say = (p, text, color, size) => { const q = toScreen(p); octx.fillStyle = color; octx.font = `700 ${size}px "Source Sans 3", sans-serif`; octx.fillText(text, q[0], q[1] + 4); };
+    const ember = col('--ember');
+    say(world(0, 0, 0.5).map((v, i) => (i === 0 ? v + fSide * 0.9 : i === 1 ? -H / 2 - 0.1 : v)), 'FRONT', ember, 13);
+    say(world(1, 0, 0.5).map((v, i) => (i === 0 ? v - fSide * 0.9 : i === 1 ? -H / 2 - 0.1 : v)), 'REAR', ember, 13);
+    say([0, H / 2 + 0.7, 0], 'TOP', ember, 12);
+    say(add(cp, [0, 0.62, -0.5]), 'CPU', col('--muted'), 10);
+  };
+  const nearest = (x, y) => canvas.hits.filter((s) => Math.hypot(s.x - x, s.y - y) < s.r * 1.3).sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y))[0];
+  return { render, nearest };
 }
 
+const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
+// a fan: a square frame, a ring in the header's colour, nine blades and a hub, lying across `n`
+function fanModel(a, c, n, r, tintHex) {
+  const u = unit3(cross(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
+  const vv = cross(n, u);
+  const rgbh = (s, k) => [parseInt(s.slice(1, 3), 16) / 255, parseInt(s.slice(3, 5), 16) / 255, parseInt(s.slice(5, 7), 16) / 255, 1].map((x, i) => (i < 3 ? x * k : x));
+  const vtx = (p, nn, cc) => a.push(p[0], p[1], p[2], nn[0], nn[1], nn[2], cc[0], cc[1], cc[2], cc[3]);
+  const quad = (p0, p1, p2, p3, nn, cc) => { vtx(p0, nn, cc); vtx(p1, nn, cc); vtx(p2, nn, cc); vtx(p0, nn, cc); vtx(p2, nn, cc); vtx(p3, nn, cc); };
+  const sc = (p, k) => [p[0] * k, p[1] * k, p[2] * k], ad = (p, q) => [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
+  const at = (o, t, rr) => ad(o, ad(sc(u, Math.cos(t) * rr), sc(vv, Math.sin(t) * rr)));
+  const T = 0.06; // half the thickness
+  // the frame: a square plate with the ring cut out of it, drawn as four bars
+  const fr = r * 1.13, bar = r * 1.13 - r * 0.97;
+  const dark = [0.14, 0.157, 0.149, 1];
+  for (const [i, j] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const ctr = ad(c, ad(sc(u, i * (fr - bar / 2)), sc(vv, j * (fr - bar / 2))));
+    const A = i ? sc(u, bar / 2) : sc(u, fr), B = i ? sc(vv, fr) : sc(vv, bar / 2);
+    for (const s of [-1, 1]) { const o = ad(ctr, sc(n, s * T)); quad(ad(o, ad(sc(A, -1), sc(B, -1))), ad(o, ad(A, sc(B, -1))), ad(o, ad(A, B)), ad(o, ad(sc(A, -1), B)), sc(n, s), dark); }
+  }
+  const tintc = rgbh(tintHex, 1);
+  const seg = 28;
+  for (let i = 0; i < seg; i++) { // the ring
+    const t0 = (i / seg) * 2 * Math.PI, t1 = ((i + 1) / seg) * 2 * Math.PI;
+    for (const s of [-1, 1]) { const o = ad(c, sc(n, s * (T + 0.005))); quad(at(o, t0, r * 0.93), at(o, t1, r * 0.93), at(o, t1, r), at(o, t0, r), sc(n, s), tintc); }
+  }
+  for (let b = 0; b < 9; b++) { // the blades
+    const t = (b / 9) * 2 * Math.PI, o = ad(c, sc(n, 0.01));
+    quad(at(o, t, r * 0.26), at(o, t + 0.28, r * 0.26), at(o, t + 0.9, r * 0.92), at(o, t + 0.5, r * 0.94), n, [0.37, 0.39, 0.38, 1]);
+    quad(at(o, t, r * 0.26), at(o, t + 0.28, r * 0.26), at(o, t + 0.9, r * 0.92), at(o, t + 0.5, r * 0.94), sc(n, -1), [0.37, 0.39, 0.38, 1]);
+  }
+  for (const s of [-1, 1]) { // the hub
+    const o = ad(c, sc(n, s * (T + 0.01)));
+    for (let i = 0; i < 16; i++) { const t0 = (i / 16) * 2 * Math.PI, t1 = ((i + 1) / 16) * 2 * Math.PI; vtx(o, sc(n, s), tintc); vtx(at(o, t0, r * 0.3), sc(n, s), tintc); vtx(at(o, t1, r * 0.3), sc(n, s), tintc); }
+  }
+}
+
+
+// the places of a case with the number of fans the player said each side has
+// the fans of the headers that are watched and not put in a place of the case layout yet
+function unplacedFans() {
+  const lay = state.layout.settings, ids = new Set(slotsOf(state.layout.case, lay).map((sl) => sl.id));
+  return state.fans.filter((f) => f.controllable && !f.pump && f.zone !== 'gpu' && !f.ignored)
+    .reduce((n, f) => n + Math.max(0, f.count - (lay.fans[f.id] || []).filter((p) => ids.has(p.slot)).length), 0);
+}
+const countOf = (row, lay) => Math.min(row.max, (lay.counts || {})[row.key] ?? row.default);
+const slotsOf = (cd, lay) => cd.rows.flatMap((r) => r.slots[countOf(r, lay)]);
 function layoutSection() {
   const S = state;
   const lay = S.layout.settings;
+  const cd = S.layout.case;
+  const cs = { ...cd, glass: ['left'], slots: slotsOf(cd, lay) };
   const headers = S.fans.filter((f) => f.controllable && !f.pump && f.zone !== 'gpu');
   if (!headers.length) return null;
+  const slotIds = new Set(cs.slots.map((s) => s.id));
   const send = (next) => api('/api/layout', next);
-  const edit = (change) => { const next = JSON.parse(JSON.stringify(lay)); change(next); send(next); };
-  const pick = (options, value, onchange, label) => h('select', { 'aria-label': label, onchange: (e) => onchange(e.target.value) }, options.map(([v, t]) => h('option', { value: v, selected: v === value }, t)));
+  // the page shows the change at once; the program has it a moment later
+  const edit = (change) => {
+    const next = JSON.parse(JSON.stringify(lay));
+    change(next);
+    // the places move when a side has more or fewer fans: the fans follow their place, and one whose place is gone goes back below
+    const at = new Map(slotsOf(cd, next).map((sl) => [sl.id, sl]));
+    for (const id of Object.keys(next.fans)) {
+      next.fans[id] = next.fans[id].filter((p) => at.has(p.slot)).map((p) => ({ ...p, x: at.get(p.slot).x, y: at.get(p.slot).y }));
+      if (!next.fans[id].length) delete next.fans[id];
+    }
+    state.layout.settings = next; const done = send(next); render(true); return done; };
+  // places from an earlier layout (before the places were chosen) or from another case are not shown: they are let go
+  const stale = Object.values(lay.fans).some((l) => l.some((p) => !p.slot || !slotIds.has(p.slot)));
+  if (stale) {
+    const next = JSON.parse(JSON.stringify(lay));
+    for (const id of Object.keys(next.fans)) { next.fans[id] = next.fans[id].filter((p) => p.slot && slotIds.has(p.slot)); if (!next.fans[id].length) delete next.fans[id]; }
+    send(next);
+  }
+  const placed = new Map();
+  headers.forEach((hd) => (lay.fans[hd.id] || []).forEach((p, k) => { if (p.slot && slotIds.has(p.slot)) placed.set(p.slot, { header: hd, k, p }); }));
+  // one chip for each header with fans left to place, and how many are left
+  const waiting = headers.filter((hd) => !hd.ignored).map((hd) => ({ hd, left: Math.max(0, hd.count - (lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length) })).filter((w) => w.left > 0);
+
   const sec = h('section', { class: 'section layout' }, h('h2', null, 'Case layout'),
-    h('p', { class: 'note' }, 'Say where each fan is and which way its air runs. Smart uses it to share the cooling between headers, to help a hot graphics card and to keep the air in and out balanced. A header can have fans in different places.'));
-  sec.append(h('div', { class: 'field' }, h('label', null, 'Case'), pick(CASES, lay.caseType, (v) => edit((n) => { n.caseType = v; }), 'Case type'),
-    h('label', { class: 'second' }, 'Graphics card'), pick(MOUNTS, lay.gpu, (v) => edit((n) => { n.gpu = v; }), 'Graphics card position')));
-  sec.append(layoutDrawing(S.layout.drawing, lay.caseType));
-  sec.append(h('p', { class: 'hint2' }, 'Seen from the side, the front on the left. An arrow is the way the air runs; orange takes air in, grey sends it out. The number is the header\'s. A ring is a fan on a side panel: a dot sends air toward you, a cross away from you.'));
-  const names = Object.keys(lay.fans);
-  headers.forEach((f) => {
-    const list = lay.fans[f.id] || [];
-    const card = h('div', { class: 'card hdr' }, h('div', { class: 'head' }, h('div', { class: 'name' }, `${names.includes(f.id) ? names.indexOf(f.id) + 1 : '-'}  ${f.name}`),
-      h('button', { class: 'btn', disabled: list.length >= MAX_FANS_PER_HEADER, onclick: () => edit((n) => { (n.fans[f.id] = n.fans[f.id] || []).push({ face: 'front', flow: 'intake', angle: 0 }); }) }, list.length ? 'Add a fan' : 'Place its fans')));
-    list.forEach((p, k) => {
-      card.append(h('div', { class: 'field place' },
-        h('span', { class: 'idx' }, 'Fan ' + (k + 1)),
-        pick(FACES, p.face, (v) => edit((n) => { n.fans[f.id][k].face = v; }), 'Face of the case'),
-        pick([['intake', 'Takes air in'], ['exhaust', 'Sends air out']], p.flow, (v) => edit((n) => { n.fans[f.id][k].flow = v; }), 'Direction'),
-        h('label', { class: 'tilt' }, 'Tilt'),
-        h('input', { type: 'number', min: -90, max: 90, step: 5, value: p.angle, 'aria-label': 'Tilt in degrees', onchange: (e) => edit((n) => { n.fans[f.id][k].angle = Math.max(-90, Math.min(90, Math.round(+e.target.value || 0))); }) }),
-        h('span', { class: 'deg' }, '\u00b0'),
-        h('button', { class: 'chipx', title: 'Remove this fan', 'aria-label': 'Remove this fan', onclick: () => edit((n) => { n.fans[f.id].splice(k, 1); if (!n.fans[f.id].length) delete n.fans[f.id]; }) }, '\u00d7')));
-    });
-    if (!list.length) card.append(h('p', null, 'Not placed: Smart does not know where its fans are.'));
-    sec.append(card);
+    h('p', { class: 'note' }, 'Say how many fans each side of your case has, then drag each fan from below onto the place it is in. Smart uses it to share the cooling between headers, to help a hot graphics card and to keep the air in and out balanced. Turn the case with the mouse.'));
+  sec.append(h('div', { class: 'field' },
+    h('label', null, 'Front on the'),
+    h('select', { 'aria-label': 'Which side of the view the front of the case is on', onchange: (e) => edit((n) => { n.frontRight = e.target.value === 'right'; }) }, [['left', 'left'], ['right', 'right']].map(([v, t]) => h('option', { value: v, selected: (v === 'right') === !!lay.frontRight }, t))),
+    h('label', { class: 'second' }, 'Graphics card'),
+    h('select', { 'aria-label': 'Graphics card position', onchange: (e) => edit((n) => { n.gpu = e.target.value; }) }, MOUNTS.map(([v, t]) => h('option', { value: v, selected: v === lay.gpu }, t)))));
+  sec.append(h('div', { class: 'field' }, h('label', null, 'Fans on the'),
+    ...cd.rows.flatMap((r) => [h('label', { class: 'second' }, r.label),
+      h('select', { 'aria-label': r.label + ': number of fans', onchange: (e) => edit((n) => { n.counts = { ...(n.counts || {}), [r.key]: +e.target.value }; }) },
+        Array.from({ length: r.max + 1 }, (_, i) => h('option', { value: i, selected: i === countOf(r, lay) }, String(i))))])));
+
+  const ui = { drag: null, hover: null };
+  const fxs = lay.frontRight ? -1 : 1;
+  const canvas = h('canvas', { class: 'caseview', role: 'img', 'aria-label': 'The case in 3D, with the places for its fans. Drag a fan onto a place.' });
+  const overlay = h('canvas', { class: 'caseover' });
+  // the fan that was clicked: a small box at the top right of the view, to turn it round or take it out
+  const chosen = layoutSelected && placed.get(layoutSelected);
+  const popup = chosen ? h('div', { class: 'fanpop' },
+    h('div', { class: 'fphead' }, h('span', { class: 'dotn', style: { background: TINTS[headers.indexOf(chosen.header) % TINTS.length] } }, String(headers.indexOf(chosen.header) + 1)), fanLabel(chosen.header),
+      h('button', { class: 'fpx', title: 'Close', 'aria-label': 'Close', onclick: () => { layoutSelected = null; render(true); } }, '×')),
+    h('div', { class: 'fpflow' }, chosen.p.flow === 'intake' ? 'Takes air in' : 'Sends air out'),
+    h('div', { class: 'fpbtns' },
+      h('button', { class: 'btn small', onclick: () => edit((n) => { const p = n.fans[chosen.header.id].find((q) => q.slot === layoutSelected); p.flow = p.flow === 'intake' ? 'exhaust' : 'intake'; }) }, 'Turn around'),
+      h('button', { class: 'btn small', onclick: () => { const id = layoutSelected; layoutSelected = null; edit((n) => { n.fans[chosen.header.id] = n.fans[chosen.header.id].filter((p) => p.slot !== id); if (!n.fans[chosen.header.id].length) delete n.fans[chosen.header.id]; }); } }, 'Take it out'))) : null;
+  // where to look from: one click turns the case to the side, the front, the top...
+  const looks = [['Default', -0.7, 0.42], ['Window side', 0, 0.05], ['Other side', Math.PI, 0.05], ['Front', -fxs * Math.PI / 2, 0.05], ['Rear', fxs * Math.PI / 2, 0.05], ['Top', 0, 1.35]];
+  const lookbar = h('div', { class: 'lookbar' }, looks.map(([name, yaw, pitch]) => h('button', { class: 'btn small', onclick: () => { view.yaw = yaw; view.pitch = pitch; scene.render(); } }, name)));
+  const stage = h('div', { class: 'stage' }, canvas, overlay, lookbar, popup);
+  const scene = layoutView(canvas, overlay, cs, lay, headers, placed, ui);
+  const redraw = () => requestAnimationFrame(() => scene.render());
+  const local2 = (ev) => { const r = canvas.getBoundingClientRect(); return [ev.clientX - r.left, ev.clientY - r.top]; };
+  let ghost = null;
+  const tray = h('div', { class: 'tray' });
+
+  // a fan being dragged, from the tray (header) or from a place (from)
+  const begin = (ev, fan) => {
+    ev.preventDefault();
+    ui.drag = fan;
+    ghost = h('div', { class: 'ghost', style: { borderColor: TINTS[headers.indexOf(fan.header) % TINTS.length] } }, String(headers.indexOf(fan.header) + 1));
+    document.body.append(ghost);
+    const move = (e) => {
+      ghost.style.left = e.clientX + 'px'; ghost.style.top = e.clientY + 'px';
+      const [x, y] = local2(e);
+      const near = scene.nearest(x, y);
+      const free = near && !placed.has(near.slot.id);
+      ui.hover = free ? near.slot.id : null;
+      redraw();
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up);
+      ghost.remove(); ghost = null;
+      const target = cs.slots.find((s) => s.id === ui.hover);
+      ui.drag = null; ui.hover = null;
+      if (target) {
+        edit((n) => { (n.fans[fan.header.id] = n.fans[fan.header.id] || []).push({ face: target.face, flow: target.flow, angle: target.angle, x: target.x, y: target.y, slot: target.id }); });
+        layoutSelected = target.id;
+      }
+      redraw();
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    move(ev);
+  };
+  // the mouse on the case: a click picks a placed fan, a drag turns the case
+  canvas.addEventListener('pointerdown', (ev) => {
+    const [x, y] = local2(ev);
+    const near = scene.nearest(x, y);
+    const here = near && placed.get(near.slot.id);
+    // a placed fan is not lifted again (take it out to move it)
+    ev.preventDefault();
+    let last = [ev.clientX, ev.clientY], moved = false;
+    canvas.setPointerCapture(ev.pointerId);
+    const turn = (e) => { moved = moved || Math.hypot(e.clientX - ev.clientX, e.clientY - ev.clientY) > 4; view.yaw += (e.clientX - last[0]) * 0.008; view.pitch = Math.max(-0.2, Math.min(1.35, view.pitch + (e.clientY - last[1]) * 0.006)); last = [e.clientX, e.clientY]; redraw(); };
+    const stop = () => {
+      canvas.removeEventListener('pointermove', turn); canvas.removeEventListener('pointerup', stop);
+      if (!moved && here) { layoutSelected = layoutSelected === near.slot.id ? null : near.slot.id; render(true); }
+    };
+    canvas.addEventListener('pointermove', turn); canvas.addEventListener('pointerup', stop);
   });
-  sec.append(h('p', { class: 'hint2' }, 'Tilt turns a fan from straight on: on the front or the rear, positive aims toward the top; on the top or the bottom, toward the rear; on a side panel, toward the rear of the case. Use it for an angled front, a fishtank\'s corner fans or a fan that leans toward the card.'));
+  sec.append(stage);
+  // what the way the fans face says about the airflow, with the one click that follows it
+  const advice = S.layout.advice || [];
+  if (advice.length) {
+    const flipAt = (slot) => edit((n) => { for (const l of Object.values(n.fans)) for (const p of l) if (p.slot === slot) p.flow = p.flow === 'intake' ? 'exhaust' : 'intake'; });
+    sec.append(h('div', { class: 'advice' }, h('div', { class: 'plabel' }, 'Airflow'), advice.map((a) => h('div', { class: 'advrow' }, h('span', null, a.text), a.slot ? h('button', { class: 'btn small', onclick: () => flipAt(a.slot) }, 'Turn around') : null))));
+  }
+
+  // what is left to place
+  if (waiting.length) tray.append(...waiting.map(({ hd, left }) => h('div', { class: 'chipfan', title: fanName(hd) + ': drag a fan onto a place (' + left + ' left)', onpointerdown: (ev) => begin(ev, { header: hd }) }, h('span', { class: 'dotn', style: { background: TINTS[headers.indexOf(hd) % TINTS.length] } }, String(headers.indexOf(hd) + 1)), hd.name, h('span', { class: 'xn' }, left + ' left'))));
+  else tray.append(h('span', { class: 'allset' }, 'Every fan is placed. Drag one back here to take it out.'));
+  sec.append(h('div', { class: 'traywrap' }, h('div', { class: 'plabel' }, 'Fans to place'), tray));
+  // every fan header, as on the list above: its name and number of fans, the ones that read 0 RPM dimmed, with the way back to watching them
+  sec.append(h('div', { class: 'key' }, headers.map((hd, i) => h('div', { class: 'keyrow' + (hd.ignored ? ' off' : '') },
+    h('span', { class: 'dotn', style: { background: TINTS[i % TINTS.length] } }, String(i + 1)),
+    h('span', { class: 'kname' }, fanLabel(hd)),
+    h('span', { class: 'kplaced' }, `${(lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length} of ${hd.count} placed`),
+    h('span', { class: 'krpm' }, hd.rpm == null ? '' : `${hd.rpm} RPM`)))));
+  sec.append(h('p', { class: 'hint2' }, 'An orange arrow takes air in, a grey one sends it out; click a placed fan to turn it round or take it out (to move one, take it out first). A header has as many fans as you say in its Settings (X2, X3...). Fans that stay unplaced count like the ones that are.'));
+  requestAnimationFrame(() => requestAnimationFrame(() => scene.render()));
+  window.addEventListener('resize', redraw, { once: true });
   return sec;
 }
 
 function fansPage(root) {
   const L = livePage(root);
   const S = state;
-  const fanItem = (f) => ({ ref: reading(fanName(f), fanFmt(f), fanActions(f)), fan: f.id });
+  const fanItem = (f) => ({ ref: reading(h('span', { class: 'fanlabel' }, fanDot(f), fanLabel(f)), fanFmt(f), fanActions(f)), fan: f.id });
   const board = S.fans.filter((f) => f.zone !== 'cooler').map(fanItem);
   const cooling = S.fans.filter((f) => f.zone === 'cooler').map(fanItem);
   L.live.push(...board, ...cooling);
@@ -1150,12 +1501,13 @@ function screensSection() {
 function maintenancePage(root) {
   const mark = { ok: '✓', warn: '!', fail: '✕' };
   const word = { learning: 'Learning', steady: 'Steady', cooler: 'Cooler', hotter: 'Hotter', 'much-hotter': 'Much hotter' };
+  const fanWord = { learning: 'Learning', steady: 'Steady', cooler: 'Faster', hotter: 'Slower', 'much-hotter': 'Much slower' };
   const tone = { learning: 'ok', steady: 'ok', cooler: 'ok', hotter: 'warn', 'much-hotter': 'fail' };
   root.append(h('section', { class: 'section' }, h('h2', null, 'Maintenance'),
-    h('p', { class: 'note' }, 'Is a part hotter than it used to be at the same load? Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
+    h('p', { class: 'note' }, 'Is a part hotter than it used to be at the same load, or a fan slower at the same speed? Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
   for (const i of state.upkeep)
     root.append(h('div', { class: 'dev roomy check ' + tone[i.verdict] }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, i.verdict === 'learning' ? '·' : mark[tone[i.verdict]]),
-      h('div', { class: 'meta' }, h('div', { class: 'n' }, `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
+      h('div', { class: 'meta' }, h('div', { class: 'n' }, i.key.startsWith('fan:') ? `${i.name}: ${fanWord[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${Math.round(i.delta)}% rpm at the same speed)` : ''}` : `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
   return () => {};
 }
 
@@ -1235,27 +1587,42 @@ function settingsPage(root) {
   };
   root.append(
     row('Start with Windows', 'Nordath Control starts in the tray when you log in, with the rights it needs, so that Smart cooling and your lights are in place without opening anything.', o.autostart, 'autostart'),
-    row('Warnings', 'A Windows notification when the processor passes 90°C or the graphics card passes 88°C, or when a fan is asked to turn and does not. The tray icon always shows the temperatures when you rest the pointer on it.', o.alerts, 'alerts'),
+    row('Warnings', 'A Windows notification when the processor passes 90°C or the graphics card passes 88°C, or when a fan is asked to turn and does not, or when the processor or the card slows itself down from the heat. The tray icon always shows the temperatures when you rest the pointer on it.', o.alerts, 'alerts'),
   );
   root.append(h('div', { class: 'dev roomy' },
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Updates'),
       h('div', { class: 's' }, `You have version ${state.version}. Nordath Control looks at the releases only when you ask; nothing is downloaded or installed by itself.`)),
     h('button', { class: 'btn', onclick: () => api('/api/update/check') }, 'Check for updates')));
+  // the case layout, the number of fans of each header and the benchmark, as a file to keep or to take to another PC
+  const pick = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    let said = 'That did not work.';
+    try {
+      const r = await fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: await file.text() });
+      const v = await r.json().catch(() => ({}));
+      said = r.ok ? v.said : v.error || said;
+    } catch (err) { /* the message above stands */ }
+    local = { title: 'Setup file', text: said, buttons: [{ label: 'OK' }] };
+    renderOverlay();
+  } });
+  const save = async () => {
+    const r = await fetch('/api/export');
+    if (!r.ok) return showError('That did not work.');
+    const a = h('a', { href: URL.createObjectURL(await r.blob()), download: 'nordath-control-setup.json' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  };
+  root.append(h('div', { class: 'dev roomy' },
+    h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Setup file'),
+      h('div', { class: 's' }, 'Saves where your fans are in the case, how many fans each header has and the Smart benchmark in a file, to keep as a backup or to take to another PC. Loading a file takes only what fits this PC: its fan headers, and the benchmark only if it was made on a PC with the same headers.')),
+    h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: save }, 'Save to a file'), h('button', { class: 'btn', onclick: () => pick.click() }, 'Load a file'), pick)));
   root.append(h('div', { class: 'dev roomy' },
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Restart'),
       h('div', { class: 's' }, 'Stops Nordath Control completely and starts it again: the drivers, the lights, the sensors and the tray are opened anew, and the fans are back on their profile a few seconds later. Use it when a fan, a light or a sensor stops answering.')),
     h('button', { class: 'btn danger', onclick: askRestart }, 'Restart')));
-  const names = [...state.profiles.builtin.filter((b) => b.key !== 'smart' || state.smart.made).map((b) => [b.key, b.name]), ...state.profiles.own.map((n) => [n, n])];
-  const nameOf = (k) => (names.find((n) => n[0] === k) || [k, k])[1];
-  const list = state.rules.map((r) => h('div', { class: 'dev roomy' }, h('div', { class: 'meta' }, h('div', { class: 'n' }, r.process), h('div', { class: 's' }, 'Fan profile: ' + nameOf(r.profile))),
-    h('button', { class: 'btn', onclick: () => api('/api/rules', { remove: r.process }) }, 'Remove')));
-  const prog = h('input', { type: 'text', maxlength: 80, placeholder: 'game.exe', 'aria-label': 'Program' });
-  const prof = h('select', { 'aria-label': 'Fan profile' }, names.map(([k, n]) => h('option', { value: k }, n)));
-  const add = h('button', { class: 'btn', onclick: async () => { if (prog.value.trim() && (await api('/api/rules', { process: prog.value.trim(), profile: prof.value }))) prog.value = ''; } }, 'Add');
-  prog.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') add.click(); });
-  root.append(h('section', { class: 'section' }, h('h2', null, 'Fan profile by program'),
-    h('p', { class: 'note' }, 'While one of these programs runs, the fans use the profile next to it; when it ends, the profile you had comes back (unless you chose another meanwhile). Type the file name you see in the Task Manager.'),
-    list, h('div', { class: 'field' }, prog, prof, add)));
   return () => {};
 }
 
@@ -1406,12 +1773,12 @@ function renderOverlay() {
 function signature() {
   const S = state;
   switch (page) {
-    case 'fans': return S.fans.map((f) => f.count).join('') + S.profiles.current + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings);
-    case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + S.fans.map((f) => f.id + f.count).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
+    case 'fans': return (S.benchRuns || []).length + S.fans.map((f) => f.count).join('') + S.profiles.current + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings) + JSON.stringify(S.layout.advice) + layoutSelected;
+    case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
     case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
     case 'mcp': return S.mcp.enabled + S.mcp.key;
-    case 'settings': return JSON.stringify(S.options) + JSON.stringify(S.rules) + S.profiles.own.join();
+    case 'settings': return JSON.stringify(S.options);
     case 'check': return JSON.stringify(S.check);
     case 'maintenance': return JSON.stringify(S.upkeep);
     case 'screens': return S.monitors.map((m) => m.id).join();

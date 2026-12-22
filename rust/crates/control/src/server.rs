@@ -288,13 +288,14 @@ pub fn state_json(app: &App) -> Value {
             "weights": snap.smart.weights.iter().map(|(id, w)| json!({"id": id, "share": w})).collect::<Vec<_>>(),
             "pumpFloor": snap.smart.pump_floor,
         },
+        "benchRuns": app.hub.runs().iter().map(|r| json!({"made": r.cal.made, "placed": r.placed, "t0": r.cal.t0,
+            "resistance": r.cal.resistance.iter().map(|(p, v)| json!([p, v])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
         "options": {"autostart": app.hub.options().0, "alerts": app.hub.options().1},
-        "layout": {"settings": layout.to_json(), "drawing": layout.drawing()},
+        "layout": {"settings": layout.to_json(), "case": crate::layout::catalog_json(), "advice": layout.advice().iter().map(|(slot, text)| json!({"slot": slot, "text": text})).collect::<Vec<_>>()},
         "terms": {"version": crate::hub::TERMS_VERSION, "accepted": app.hub.terms() == crate::hub::TERMS_VERSION, "text": crate::hub::NOTICE},
         "upkeep": app.hub.upkeep().iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
         "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json())},
-        "rules": app.hub.rules().iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
         "monitors": app.hub.monitors().iter().map(|m| json!({"id": m.id, "name": m.name, "percent": m.percent})).collect::<Vec<_>>(),
         "check": checks_json(app, &snap),
         "facts": snap.facts.iter().map(|f| json!({"group": f.group, "label": f.label, "value": f.value})).collect::<Vec<_>>(),
@@ -505,24 +506,6 @@ fn route(app: &App, req: &Request) -> Response {
             app.hub.set_follow(follow, on);
             Response::ok()
         }
-        ("POST", "/api/rules") => {
-            let v = match body_json(req) {
-                Ok(v) => v,
-                Err(r) => return r,
-            };
-            if let Some(p) = v.get("remove").and_then(Value::as_str) {
-                app.hub.remove_rule(p);
-                return Response::ok();
-            }
-            let (process, profile) = (
-                v.get("process").and_then(Value::as_str).unwrap_or_default(),
-                v.get("profile").and_then(Value::as_str).unwrap_or_default(),
-            );
-            match app.hub.add_rule(process, profile) {
-                Ok(()) => Response::ok(),
-                Err(why) => Response::error(400, &why),
-            }
-        }
         ("POST", "/api/monitor") => {
             let v = match body_json(req) {
                 Ok(v) => v,
@@ -663,6 +646,25 @@ fn route(app: &App, req: &Request) -> Response {
         ("POST", "/api/quit") => {
             (app.quit)();
             Response::ok()
+        }
+        ("GET", "/api/export") => Response::json(200, app.hub.export()),
+        ("POST", "/api/import") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let headers: Vec<String> = app
+                .hub
+                .snapshot()
+                .fans
+                .iter()
+                .filter(|f| f.controllable && !f.pump)
+                .map(|f| f.id.clone())
+                .collect();
+            match app.hub.import(&v, &headers) {
+                Ok(said) => Response::json(200, json!({"ok": true, "said": said})),
+                Err(why) => Response::error(400, &why),
+            }
         }
         ("POST", "/api/restart") => match (app.restart)() {
             Ok(()) => Response::ok(),
@@ -1077,7 +1079,7 @@ mod tests {
             403
         );
         let upkeep = state_of(&app)["upkeep"].clone();
-        assert_eq!(upkeep.as_array().unwrap().len(), 2);
+        assert!(upkeep.as_array().unwrap().len() >= 2, "the two parts, then the fans");
         assert_eq!(upkeep[0]["verdict"], "learning");
     }
 
@@ -1085,8 +1087,12 @@ mod tests {
         serde_json::from_slice(&handle(app, PORT, TOKEN, &get("/api/state", &[("cookie", "nordath=k3y")])).body).unwrap()
     }
 
+    fn body_of(app: &App, req: Request) -> Value {
+        serde_json::from_slice(&handle(app, PORT, TOKEN, &req).body).unwrap()
+    }
+
     #[test]
-    fn scenes_rules_follow_and_screens_are_driven_through_the_api() {
+    fn scenes_follow_and_screens_are_driven_through_the_api() {
         let app = app();
         // one light for every light, then a scene of it
         let all = json!({"id": "*", "light": {"effect": "static", "color": [1, 2, 3], "brightness": 50}});
@@ -1105,15 +1111,6 @@ mod tests {
         assert_eq!(state_of(&app)["scenes"][0]["name"], "Night");
         assert_eq!(status(&app, post("/api/scene", r#"{"action":"delete","name":"Night"}"#)), 200);
         assert!(state_of(&app)["scenes"].as_array().unwrap().is_empty());
-        // a program rule
-        assert_eq!(
-            status(&app, post("/api/rules", r#"{"process":"Game.exe","profile":"performance"}"#)),
-            200
-        );
-        assert_eq!(status(&app, post("/api/rules", r#"{"process":"Game.exe","profile":"nope"}"#)), 400);
-        assert_eq!(state_of(&app)["rules"][0]["process"], "game.exe");
-        assert_eq!(status(&app, post("/api/rules", r#"{"remove":"game.exe"}"#)), 200);
-        assert!(state_of(&app)["rules"].as_array().unwrap().is_empty());
         // lights that follow a temperature: only a temperature Nordath Control reads, and a range that makes sense
         let rule = json!({"sensor": "cpu-temp", "low": 40, "high": 80, "cool": [0, 0, 255], "hot": [255, 0, 0]});
         assert_eq!(
@@ -1175,22 +1172,55 @@ mod tests {
             .map(|f| f["id"].as_str().unwrap().to_string())
             .unwrap();
         assert_eq!(state["layout"]["settings"]["gpu"], "horizontal");
-        let body = json!({"caseType": "fishtank", "gpu": "vertical",
-            "fans": {id.clone(): [{"face": "front", "flow": "intake", "angle": 20}, {"face": "top", "flow": "exhaust", "angle": 0}]}});
+        let body = json!({"gpu": "vertical", "counts": {"top": 2},
+            "fans": {id.clone(): [{"face": "front", "flow": "intake", "angle": 20, "x": 0.03, "y": 0.5, "slot": "f1"}, {"face": "top", "flow": "exhaust", "angle": 0}]}});
         assert_eq!(status(&app, post("/api/layout", &body.to_string())), 200);
         let now = state_of(&app);
-        assert_eq!(now["layout"]["settings"]["caseType"], "fishtank");
         assert_eq!(now["layout"]["settings"]["fans"][id.as_str()].as_array().unwrap().len(), 2);
-        assert_eq!(now["layout"]["drawing"]["fans"].as_array().unwrap().len(), 2);
-        // two places on a header make it two fans
+        assert!(now["layout"]["case"]["rows"].as_array().unwrap().len() >= 5);
+        assert_eq!(now["layout"]["settings"]["counts"]["top"], 2);
+        // the place the page chose is kept, and it does not change how many fans the player said the header has
+        assert_eq!(now["layout"]["settings"]["fans"][id.as_str()][0]["slot"], "f1");
         assert_eq!(
             now["fans"].as_array().unwrap().iter().find(|f| f["id"] == id.as_str()).unwrap()["count"],
-            2
+            1
         );
         // a header that is not there is refused, and so is nonsense
         let bad = json!({"fans": {"nope": [{"face": "front", "flow": "intake"}]}});
         assert_eq!(status(&app, post("/api/layout", &bad.to_string())), 404);
         assert_eq!(status(&app, post("/api/layout", "not json")), 400);
+    }
+
+    #[test]
+    fn a_setup_can_be_saved_and_put_back_and_only_what_fits_this_pc_is_taken() {
+        let app = app();
+        let state = state_of(&app);
+        let id = state["fans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["controllable"] == true && f["pump"] != true)
+            .map(|f| f["id"].as_str().unwrap().to_string())
+            .unwrap();
+        let layout = json!({"gpu": "vertical", "counts": {"top": 2}, "fans": {id.clone(): [{"face": "top", "flow": "exhaust", "angle": 0, "x": 0.5, "y": 0.97, "slot": "t1"}]}});
+        assert_eq!(status(&app, post("/api/layout", &layout.to_string())), 200);
+        let saved = body_of(&app, get("/api/export", &[("cookie", "nordath=k3y")]));
+        assert_eq!(
+            (saved["app"].as_str(), saved["kind"].as_str()),
+            (Some("nordath-control"), Some("setup"))
+        );
+        // another PC's file: its headers are not ours, so nothing is placed; this PC's file puts it all back
+        let mut elsewhere = saved.clone();
+        elsewhere["layout"]["fans"] = json!({"other-pc-fan": [{"face": "top", "flow": "exhaust", "angle": 0, "slot": "t1"}]});
+        let r = body_of(&app, post("/api/import", &elsewhere.to_string()));
+        assert!(r["said"].as_str().unwrap().starts_with("0 fans placed"), "{r}");
+        assert_eq!(state_of(&app)["layout"]["settings"]["fans"].as_object().unwrap().len(), 0);
+        let r = body_of(&app, post("/api/import", &saved.to_string()));
+        assert!(r["said"].as_str().unwrap().starts_with("1 fan placed"), "{r}");
+        assert_eq!(state_of(&app)["layout"]["settings"]["gpu"], "vertical");
+        assert_eq!(state_of(&app)["layout"]["settings"]["counts"]["top"], 2);
+        // a file that is not a setup is refused
+        assert_eq!(status(&app, post("/api/import", r#"{"hello": 1}"#)), 400);
     }
 
     #[test]

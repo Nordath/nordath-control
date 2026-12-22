@@ -50,27 +50,6 @@ pub fn blend(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     })
 }
 
-/// A fan profile that is applied while a program runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rule {
-    /// The program's file name, lower case (`cyberpunk2077.exe`).
-    pub process: String,
-    /// The profile (a built-in's key or the player's own name).
-    pub profile: String,
-}
-
-/// The first rule whose program is running (names compared without case).
-pub fn pick<'a>(rules: &'a [Rule], running: &[String]) -> Option<&'a Rule> {
-    rules.iter().find(|r| running.iter().any(|p| p.eq_ignore_ascii_case(&r.process)))
-}
-
-/// A program name as it is kept: a file name, lower case, no folders, `.exe` added.
-pub fn clean_process(s: &str) -> Option<String> {
-    let name = s.trim().rsplit(['\\', '/']).next()?.trim().to_lowercase();
-    let name = if name.ends_with(".exe") { name } else { format!("{name}.exe") };
-    (name.len() > 4 && name.len() <= 80 && !name.contains(['"', '<', '>', '|', '*', '?', ':'])).then_some(name)
-}
-
 /// What a scene keeps: every light, and the fan profile if the player chose one with it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
@@ -114,31 +93,5 @@ mod tests {
         bad["high"] = json!(30);
         assert_eq!(Follow::from_json(&bad), None);
         assert_eq!(Follow::from_json(&json!({"sensor": "x"})), None);
-    }
-
-    #[test]
-    fn the_first_rule_with_a_running_program_wins_without_regard_to_case() {
-        let rules = vec![
-            Rule {
-                process: "blender.exe".into(),
-                profile: "performance".into(),
-            },
-            Rule {
-                process: "game.exe".into(),
-                profile: "balanced".into(),
-            },
-        ];
-        let running = vec!["Explorer.EXE".to_string(), "GAME.exe".to_string()];
-        assert_eq!(pick(&rules, &running).map(|r| r.profile.as_str()), Some("balanced"));
-        assert!(pick(&rules, &["notepad.exe".to_string()]).is_none());
-        assert!(pick(&[], &running).is_none());
-    }
-
-    #[test]
-    fn a_program_name_is_cleaned_and_odd_ones_are_refused() {
-        assert_eq!(clean_process(" C:\\Games\\Doom.EXE ").as_deref(), Some("doom.exe"));
-        assert_eq!(clean_process("blender").as_deref(), Some("blender.exe"));
-        assert_eq!(clean_process(""), None);
-        assert_eq!(clean_process("a|b"), None);
     }
 }

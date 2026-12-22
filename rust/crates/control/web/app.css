@@ -336,24 +336,52 @@ ul.bullets { margin: 4px 0 8px; padding-left: 22px; color: var(--soft); font-siz
 
 /* where the fans are in the case */
 .layout .field select { min-width: 0; }
-.layout .field label.second { margin-left: 18px; width: auto; }
-.caseview { display: block; width: 100%; max-width: 560px; height: auto; margin: 14px 0 6px; background: var(--ground); border: 1px solid var(--line); }
-.caseview .shell { fill: none; stroke: var(--muted); stroke-width: 2; }
-.caseview .shell.open { stroke-dasharray: 6 5; }
-.caseview .glass { fill: rgba(var(--ember-rgb), .04); stroke: var(--line); stroke-width: 1; }
-.caseview .part { fill: var(--card); stroke: var(--soft); stroke-width: 1.5; }
-.caseview .fanbody { fill: var(--card); stroke: var(--muted); stroke-width: 1.5; }
-.caseview .lbl { fill: var(--muted); font-size: 11px; }
-.caseview .lbl.on { fill: var(--text); font-size: 10px; font-weight: 600; }
-.caseview .air { stroke: var(--ember); stroke-width: 2.5; fill: none; }
-.caseview .air.exhaust { stroke: var(--muted); }
-.caseview .air.head { fill: var(--ember); stroke: none; }
-.caseview .air.exhaust.head { fill: var(--muted); }
-.caseview .air.ring { stroke-width: 2; fill: none; }
-.layout .hdr .head { align-items: center; }
-.layout .place { flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-.layout .place .idx { width: 48px; color: var(--muted); }
-.layout .place input[type=number] { width: 64px; }
-.layout .place .tilt { width: auto; color: var(--muted); }
-.layout .place .deg { margin-left: -4px; color: var(--muted); }
-.layout .place .chipx { margin-left: auto; border: 1px solid var(--line); border-radius: 0; padding: 4px 10px; font-size: 16px; }
+.layout .field { flex-wrap: wrap; }
+.layout .field label.second { width: auto; margin-left: 14px; }
+.stage { margin: 10px 0 8px; background: var(--ground); border: 1px solid var(--line); }
+.stage { position: relative; }
+.caseview { display: block; width: 100%; height: 520px; cursor: grab; touch-action: none; user-select: none; }
+.caseover { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.caseview:active { cursor: grabbing; }
+.traywrap { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 10px 12px; background: var(--card); border: 1px solid var(--line); }
+.tray { display: flex; flex-wrap: wrap; gap: 8px; flex: 1; min-height: 34px; align-items: center; }
+.chipfan { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px 6px 6px; background: var(--hover); border: 1px solid var(--line); color: var(--text); cursor: grab; touch-action: none; user-select: none; }
+.chipfan:hover { border-color: var(--ember); }
+.dotn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; color: var(--ground); font-size: 12px; font-weight: 700; flex: none; }
+.allset { color: var(--muted); font-size: 13px; }
+.ghost { position: fixed; z-index: 10; width: 34px; height: 34px; margin: -17px 0 0 -17px; display: flex; align-items: center; justify-content: center; border: 3px solid var(--ember); border-radius: 50%; background: var(--card); color: var(--text); font-weight: 700; pointer-events: none; }
+.key { display: flex; flex-direction: column; margin: 12px 0 4px; }
+.keyrow { display: flex; align-items: center; gap: 14px; padding: 6px 2px; border-top: 1px solid var(--line); color: var(--text); }
+.keyrow .kname { flex: 1; min-width: 0; }
+.keyrow .kplaced { color: var(--muted); font-size: 13px; }
+.keyrow .krpm { width: 90px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+.keyrow.off .kname, .keyrow.off .krpm { color: var(--danger); opacity: .6; }
+.keyrow.off .dotn { opacity: .5; }
+
+.fanlabel { display: inline-flex; align-items: baseline; gap: 8px; }
+.xn { color: var(--ember); font-weight: 700; font-size: 1.05em; letter-spacing: .02em; }
+.reading.ignored .xn, .keyrow.off .xn { opacity: 1; color: var(--ember); }
+.keyrow.off .kname { opacity: .75; }
+.actions .btn.eye { padding: 4px 10px; color: var(--muted); }
+.actions .btn.eye.on { color: var(--ember); }
+.hlink { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; margin-right: 14px; color: var(--ember); font-size: .85em; text-decoration: none; }
+.hlink:hover { text-decoration: underline; }
+.hlink svg { width: 13px; height: 13px; }
+
+.fanpop { position: absolute; top: 12px; right: 12px; min-width: 210px; padding: 10px 12px; background: var(--card, #141514); border: 1px solid var(--line); display: grid; gap: 8px; z-index: 2; }
+.fanpop .fphead { display: flex; align-items: center; gap: 8px; }
+.fanpop .fpx { margin-left: auto; background: none; border: 0; color: var(--muted); font-size: 1.3em; line-height: 1; cursor: pointer; }
+.fanpop .fpflow { color: var(--muted); font-size: .9em; }
+.fanpop .fpbtns { display: flex; gap: 8px; }
+.reading.ignored .dotn { opacity: .5; }
+.reading .fanlabel { gap: 10px; align-items: center; }
+
+.dotn.none { background: none; border: 1px dashed var(--muted); }
+.chipfan { touch-action: none; }
+.lookbar { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 6px; flex-wrap: wrap; z-index: 2; }
+.lookbar .btn { padding: 3px 9px; background: var(--card); }
+.advice { margin-top: 10px; padding: 10px 14px; border: 1px solid var(--line); display: grid; gap: 8px; }
+.advrow { display: flex; align-items: center; justify-content: space-between; gap: 14px; color: var(--soft); }
+.benchhist { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.benchchart { width: 100%; max-width: 640px; height: auto; display: block; margin: 8px 0; }
+.benchchart .ax { fill: var(--muted); font-size: 11px; }

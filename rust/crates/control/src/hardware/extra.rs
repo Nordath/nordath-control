@@ -500,30 +500,6 @@ impl Drop for Extra {
     }
 }
 
-/// The file names of the running programs, lower case.
-pub fn processes() -> Vec<String> {
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return out;
-        }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e);
-        while ok != 0 {
-            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
-            out.push(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase());
-            ok = Process32NextW(snap, &mut e);
-        }
-        CloseHandle(snap);
-    }
-    out
-}
-
 /// Every screen that answers a brightness question: `(handle, name, min, current, max)`. The handles must be given to `release`.
 fn physical_monitors() -> Vec<(isize, String, u32, u32, u32)> {
     use windows_sys::Win32::Devices::Display::{

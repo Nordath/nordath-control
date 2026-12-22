@@ -47,11 +47,19 @@ impl Demo {
     }
 }
 
-/// `(id, name, zone, pump, own percent, floor)`
-const FANS: [(&str, &str, Zone, bool, u8, u8); 6] = [
+/// `(id, name, zone, pump, own percent, floor)`. The headers named `board-` have no fan on them, like the empty headers of a real board: they read 0 RPM.
+fn empty(id: &str) -> bool {
+    id.starts_with("board-")
+}
+
+const FANS: [(&str, &str, Zone, bool, u8, u8); 10] = [
     ("gpu-fan", "Graphics card fans", Zone::Gpu, false, 38, 30),
     ("case-front", "Front fans", Zone::Case, false, 45, 20),
     ("case-rear", "Rear fan", Zone::Case, false, 40, 20),
+    ("board-opt", "CPU OPT Fan", Zone::Case, false, 40, 20),
+    ("board-chassis-1", "Chassis Fan 1", Zone::Case, false, 40, 20),
+    ("board-chassis-2", "Chassis Fan 2", Zone::Case, false, 40, 20),
+    ("board-chassis-4", "Chassis Fan 4", Zone::Case, false, 40, 20),
     ("cooler-pump", "Pump", Zone::Cooler, true, 70, 50),
     ("cooler-fan-1", "Radiator fan 1", Zone::Cooler, false, 45, 20),
     ("cooler-fan-2", "Radiator fan 2", Zone::Cooler, false, 45, 20),
@@ -114,10 +122,6 @@ impl Hardware for Demo {
             f("Network", "Link speed", "10 Gbps"),
             f("Network", "IPv4 address", "192.168.50.213"),
         ]
-    }
-
-    fn processes(&self) -> Vec<String> {
-        vec!["explorer.exe".into()]
     }
 
     fn sensors(&self) -> Vec<Sensor> {
@@ -229,7 +233,11 @@ impl Hardware for Demo {
                     name: (*name).into(),
                     zone: *zone,
                     pump: *pump,
-                    rpm: Some(percent as u32 * if *pump { 30 } else { 16 }),
+                    rpm: Some(if empty(id) {
+                        0
+                    } else {
+                        percent as u32 * if *pump { 30 } else { 16 }
+                    }),
                     percent: Some(percent),
                     controllable: true,
                     floor: *floor,

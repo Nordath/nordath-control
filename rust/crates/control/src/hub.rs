@@ -4,7 +4,7 @@
 //! tray, which is the whole point of a fan curve.
 
 use crate::alerts::{self, Alerter, Health};
-use crate::automation::{self, Follow, Rule, Scene};
+use crate::automation::{Follow, Scene};
 use crate::hardware::smart::{self, Calibration, Controller, GpuCooling, Run};
 use crate::hardware::{Effect, Fan, Hardware, Kind, Light, LightZone, Sensor, Zone};
 use crate::history::{self, History};
@@ -283,6 +283,17 @@ pub fn builtin_profile(key: &str, fans: &[Fan]) -> Option<HashMap<String, FanSet
     )
 }
 
+/// A benchmark that was made, kept so that a later one can be compared with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BenchRun {
+    pub cal: Calibration,
+    /// How many fans were placed in the case layout at the time (a change of layout explains a change of cooling).
+    pub placed: usize,
+}
+
+/// How many benchmarks are kept.
+const KEEP_RUNS: usize = 8;
+
 /// Everything the player chose.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
@@ -294,6 +305,8 @@ pub struct Settings {
     pub profile: Option<String>,
     /// What the benchmark learned about this PC's cooling (the Smart mode needs it).
     pub calibration: Option<Calibration>,
+    /// The benchmarks made so far, oldest first (the last is the one in force unless it was forgotten).
+    pub runs: Vec<BenchRun>,
     /// What Nordath Control believes of the graphics card's cooling, corrected as it runs (it starts from a guess).
     pub gpu_model: Option<Calibration>,
     /// Warnings (a Windows notification) are on unless the player turned them off.
@@ -305,8 +318,6 @@ pub struct Settings {
     /// Lights that take their colour from a temperature (and whether they do now).
     pub follow: Option<Follow>,
     pub follow_on: bool,
-    /// Fan profiles that are applied while a program runs.
-    pub rules: Vec<Rule>,
     /// Fans the player does not want to hear about (an empty header reads 0 RPM, and so does a fan that is out of the PC).
     pub ignored_fans: Vec<String>,
     /// How many fans the player says are on a header (one when nothing is said): the benchmark cannot count them, and they add to the noise.
@@ -333,13 +344,13 @@ impl Settings {
             .collect();
         json!({"fans": fans, "lights": lights, "profiles": profiles, "profile": self.profile,
                "calibration": self.calibration.as_ref().map(Calibration::to_json),
+               "runs": self.runs.iter().map(|r| json!({"cal": r.cal.to_json(), "placed": r.placed})).collect::<Vec<_>>(),
                "gpuModel": self.gpu_model.as_ref().map(Calibration::to_json),
                "alertsOff": self.alerts_off, "autostart": self.autostart,
                "scenes": self.scenes.iter().map(|(n, s)| (n.clone(), json!({
                    "lights": s.lights.iter().map(|(id, l)| (id.clone(), light_to_json(l))).collect::<serde_json::Map<String, Value>>(),
                    "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
                "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on,
-               "rules": self.rules.iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
                "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "layout": self.layout.to_json(), "terms": self.terms})
     }
 
@@ -363,6 +374,22 @@ impl Settings {
         }
         out.profile = v.get("profile").and_then(Value::as_str).map(str::to_string);
         out.calibration = v.get("calibration").and_then(Calibration::from_json);
+        if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+            out.runs = runs
+                .iter()
+                .filter_map(|r| {
+                    Some(BenchRun {
+                        cal: Calibration::from_json(r.get("cal")?)?,
+                        placed: r.get("placed").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    })
+                })
+                .rev()
+                .take(KEEP_RUNS)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+        }
         out.gpu_model = v.get("gpuModel").and_then(Calibration::from_json);
         if let Some(counts) = v.get("fanCounts").and_then(Value::as_object) {
             for (id, n) in counts {
@@ -408,16 +435,6 @@ impl Settings {
             .collect();
         out.follow = v.get("follow").and_then(Follow::from_json);
         out.follow_on = out.follow.is_some() && v.get("followOn").and_then(Value::as_bool).unwrap_or(false);
-        for r in v.get("rules").and_then(Value::as_array).into_iter().flatten() {
-            let process = r.get("process").and_then(Value::as_str).and_then(automation::clean_process);
-            let profile = r.get("profile").and_then(Value::as_str);
-            if let (Some(process), Some(profile)) = (process, profile) {
-                out.rules.push(Rule {
-                    process,
-                    profile: profile.to_string(),
-                });
-            }
-        }
         out
     }
 }
@@ -640,7 +657,6 @@ struct Shared {
     dirty: bool,
     smart: SmartState,
     /// The program rule that is applied now, and the profile that was chosen before it.
-    auto: Option<(String, Option<String>)>,
     /// The averages of the main readings, a minute each, kept in `history.json`.
     minutes: History,
     /// The temperature at the same load, a day at a time for a year (`maintenance.json`).
@@ -708,6 +724,10 @@ fn smart_blocked(sensors: &[Sensor], fans: &[Fan]) -> Option<String> {
 fn finish_benchmark(s: &mut Shared, result: Result<Calibration, String>) {
     match result {
         Ok(cal) => {
+            let placed = s.settings.layout.fans.values().flatten().filter(|p| p.slot.is_some()).count();
+            s.settings.runs.push(BenchRun { cal: cal.clone(), placed });
+            let extra = s.settings.runs.len().saturating_sub(KEEP_RUNS);
+            s.settings.runs.drain(..extra);
             s.settings.calibration = Some(cal);
             s.smart.error = None;
             s.dirty = true;
@@ -746,11 +766,6 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
         .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
         .then(|| hw.monitors());
     let facts = hw.facts();
-    let running = if shared.lock().unwrap().settings.rules.is_empty() {
-        Vec::new()
-    } else {
-        hw.processes()
-    };
     let (fan_jobs, light_jobs, new_alerts, tooltip) = {
         let mut s = shared.lock().unwrap();
         for sensor in &sensors {
@@ -775,36 +790,13 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             .map_or(0, |d| d.as_secs());
         s.minutes.record(epoch, &kept);
         s.upkeep.record(epoch, &kept);
-        // the program rules: a profile while a listed program runs, and the player's own choice back when it ends
-        let wanted = automation::pick(&s.settings.rules, &running).cloned();
-        match (&s.auto, wanted) {
-            (None, Some(rule)) => {
-                let before = s.settings.profile.clone();
-                if apply_profile_to(&mut s, &rule.profile).is_ok() {
-                    s.auto = Some((rule.profile.clone(), before));
-                    s.dirty = true;
-                }
-            }
-            (Some((applied_profile, before)), Some(rule)) if *applied_profile != rule.profile => {
-                let before = before.clone();
-                if apply_profile_to(&mut s, &rule.profile).is_ok() {
-                    s.auto = Some((rule.profile.clone(), before));
-                    s.dirty = true;
-                }
-            }
-            (Some((applied_profile, before)), None) => {
-                let (applied_profile, before) = (applied_profile.clone(), before.clone());
-                // the player's own choice made since is left alone
-                if s.settings.profile.as_deref() == Some(applied_profile.as_str()) {
-                    if let Some(back) = before {
-                        let _ = apply_profile_to(&mut s, &back);
-                    }
-                }
-                s.auto = None;
-                s.dirty = true;
-            }
-            _ => {}
-        }
+        s.upkeep.record_fans(
+            epoch,
+            &fans
+                .iter()
+                .filter_map(|f| Some((f.id.clone(), f.percent?, f.rpm?)))
+                .collect::<Vec<_>>(),
+        );
         let now = Instant::now();
         let dt = s.smart.last.map_or(1.5, |t| now.duration_since(t).as_secs_f32());
         s.smart.last = Some(now);
@@ -1272,15 +1264,19 @@ impl Hub {
         let s = self.shared.lock().unwrap();
         let mut own: Vec<String> = s.settings.profiles.keys().cloned().collect();
         own.sort();
-        (own, s.settings.profile.clone())
+        // a PC nothing was set on is on Auto: a profile is always in force, or the fans are the player's own ("custom")
+        let current = s
+            .settings
+            .profile
+            .clone()
+            .or_else(|| s.settings.fans.values().all(|f| f.mode == Mode::Auto).then(|| "auto".to_string()));
+        (own, current)
     }
 
     /// Gives every fan the choices of a profile (built in, or the player's).
     pub fn apply_profile(&self, name: &str) -> Result<(), String> {
         let mut s = self.shared.lock().unwrap();
         apply_profile_to(&mut s, name)?;
-        // the player chose: a program rule that was on does not undo it
-        s.auto = None;
         drop(s);
         self.changed();
         Ok(())
@@ -1350,7 +1346,11 @@ impl Hub {
         let today = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() / 86_400);
-        self.shared.lock().unwrap().upkeep.insights(today)
+        let s = self.shared.lock().unwrap();
+        let names: HashMap<String, String> = s.snapshot.fans.iter().map(|f| (f.id.clone(), f.name.clone())).collect();
+        let mut out = s.upkeep.insights(today);
+        out.extend(s.upkeep.fan_insights(today, &names));
+        out
     }
 
     pub fn set_options(&self, autostart: Option<bool>, alerts: Option<bool>) -> Result<(), String> {
@@ -1400,6 +1400,11 @@ impl Hub {
     }
 
     /// Forgets what the benchmark learned (the Smart mode then hands the fans back to their devices until it is run again).
+    /// The benchmarks made so far, oldest first.
+    pub fn runs(&self) -> Vec<BenchRun> {
+        self.shared.lock().unwrap().settings.runs.clone()
+    }
+
     pub fn forget_calibration(&self) {
         let mut s = self.shared.lock().unwrap();
         s.settings.calibration = None;
@@ -1458,23 +1463,72 @@ impl Hub {
         self.shared.lock().unwrap().settings.layout.clone()
     }
 
-    /// Keeps where the fans are. A header's fans in the layout are how many fans it has: the count follows.
+    /// Keeps where the fans are.
     pub fn set_layout(&self, layout: crate::layout::Layout) {
         let mut s = self.shared.lock().unwrap();
-        for (id, list) in &layout.fans {
-            let n = list.len().clamp(1, MAX_FANS as usize) as u8;
-            if n == 1 {
-                s.settings.fan_counts.remove(id);
-            } else {
-                s.settings.fan_counts.insert(id.clone(), n);
-            }
-        }
         if s.settings.layout == layout {
             return;
         }
         s.settings.layout = layout;
         drop(s);
         self.changed();
+    }
+
+    /// The setup that can be kept or moved to another PC: where the fans are, how many each header has, and the benchmark.
+    pub fn export(&self) -> Value {
+        let s = self.shared.lock().unwrap();
+        json!({"app": "nordath-control", "kind": "setup", "version": 1, "made": today(),
+               "layout": s.settings.layout.to_json(), "fanCounts": s.settings.fan_counts,
+               "calibration": s.settings.calibration.as_ref().map(Calibration::to_json)})
+    }
+
+    /// Takes a setup written by `export`. Only what fits this PC is taken: the headers it has (`headers` are its case fan ids), and a benchmark only when
+    /// it was made on a PC with these headers (the cooling of another PC says nothing about this one). Says what was taken.
+    pub fn import(&self, v: &Value, headers: &[String]) -> Result<String, String> {
+        if v.get("app").and_then(Value::as_str) != Some("nordath-control") || v.get("kind").and_then(Value::as_str) != Some("setup") {
+            return Err("This is not a Nordath Control setup file.".into());
+        }
+        let mut layout = crate::layout::Layout::from_json(v.get("layout").unwrap_or(&Value::Null));
+        layout.fans.retain(|id, _| headers.contains(id));
+        let placed: usize = layout.fans.values().map(Vec::len).sum();
+        let mut counts: HashMap<String, u8> = HashMap::new();
+        if let Some(map) = v.get("fanCounts").and_then(Value::as_object) {
+            for (id, n) in map {
+                if let (true, Some(n)) = (headers.contains(id), n.as_u64().filter(|n| (1..=MAX_FANS).contains(n))) {
+                    counts.insert(id.clone(), n as u8);
+                }
+            }
+        }
+        let cal = v
+            .get("calibration")
+            .and_then(Calibration::from_json)
+            .filter(|c| c.fans.keys().any(|id| headers.contains(id)));
+        let had_cal = v.get("calibration").is_some_and(|c| !c.is_null());
+        let mut s = self.shared.lock().unwrap();
+        s.settings.layout = layout;
+        for (id, n) in &counts {
+            if *n == 1 {
+                s.settings.fan_counts.remove(id);
+            } else {
+                s.settings.fan_counts.insert(id.clone(), *n);
+            }
+        }
+        let bench = match cal {
+            Some(c) => {
+                s.settings.calibration = Some(c);
+                "the benchmark was restored"
+            }
+            None if had_cal => "the benchmark was left out: it was made on another PC, run it here",
+            None => "no benchmark in the file",
+        };
+        drop(s);
+        self.changed();
+        Ok(format!(
+            "{placed} fan{} placed, {} header count{} set, {bench}.",
+            if placed == 1 { "" } else { "s" },
+            counts.len(),
+            if counts.len() == 1 { "" } else { "s" }
+        ))
     }
 
     pub fn ignored_fans(&self) -> Vec<String> {
@@ -1555,7 +1609,6 @@ impl Hub {
         if let Some(profile) = scene.profile {
             // a profile that is gone, or Smart without its benchmark, does not stop the lights
             let _ = apply_profile_to(&mut s, &profile);
-            s.auto = None;
         }
         drop(s);
         self.changed();
@@ -1588,41 +1641,6 @@ impl Hub {
         s.settings.follow_on = on && s.settings.follow.is_some();
         drop(s);
         self.changed();
-    }
-
-    pub fn rules(&self) -> Vec<Rule> {
-        self.shared.lock().unwrap().settings.rules.clone()
-    }
-
-    pub fn add_rule(&self, process: &str, profile: &str) -> Result<(), String> {
-        let process = automation::clean_process(process).ok_or("That is not a program name.")?;
-        let mut s = self.shared.lock().unwrap();
-        let known = profile == "smart" || PROFILES.iter().any(|(k, _)| *k == profile) || s.settings.profiles.contains_key(profile);
-        if !known {
-            return Err("No such profile.".into());
-        }
-        if s.settings.rules.len() >= 30 {
-            return Err("That is enough rules.".into());
-        }
-        s.settings.rules.retain(|r| r.process != process);
-        s.settings.rules.push(Rule {
-            process,
-            profile: profile.to_string(),
-        });
-        drop(s);
-        self.changed();
-        Ok(())
-    }
-
-    pub fn remove_rule(&self, process: &str) {
-        let mut s = self.shared.lock().unwrap();
-        let before = s.settings.rules.len();
-        s.settings.rules.retain(|r| r.process != process);
-        let removed = s.settings.rules.len() != before;
-        drop(s);
-        if removed {
-            self.changed();
-        }
     }
 
     /// The readings kept minute by minute: `(unix seconds, value)` for the last `minutes` minutes.
@@ -2131,6 +2149,33 @@ mod tests {
     }
 
     #[test]
+    fn the_benchmarks_made_are_kept_in_the_file_and_only_the_latest_few() {
+        let cal = |made: &str, r: f32| Calibration {
+            t0: 24.0,
+            resistance: vec![(30, r), (100, r / 2.0)],
+            fans: Default::default(),
+            made: made.into(),
+            weights: Default::default(),
+            pump_floor: smart::PUMP_MIN,
+        };
+        let mut s = Settings::default();
+        for i in 0..(KEEP_RUNS + 3) {
+            s.runs.push(BenchRun {
+                cal: cal(&format!("day {i}"), 0.4),
+                placed: i,
+            });
+        }
+        // the file keeps the newest ones, in order, and a damaged one is left out
+        let mut v = s.to_json();
+        v["runs"][KEEP_RUNS + 2]["cal"]["resistance"] = json!([[30, 0.1], [100, 0.5]]);
+        let back = Settings::from_json(&v);
+        assert_eq!(back.runs.len(), KEEP_RUNS);
+        assert_eq!(back.runs[0].cal.made, "day 2");
+        assert_eq!(back.runs.last().unwrap().cal.made, format!("day {}", KEEP_RUNS + 1));
+        assert_eq!(back.runs[0].placed, 2);
+    }
+
+    #[test]
     fn the_date_is_made_without_a_calendar() {
         let d = today();
         assert_eq!(d.len(), 10);
@@ -2313,10 +2358,9 @@ mod tests {
         assert_eq!(Settings::from_json(&s.to_json()).ignored_fans, s.ignored_fans);
     }
 
-    /// A made-up machine with two lights, a case fan, a temperature and a list of running programs, all set by the test.
+    /// A made-up machine with two lights, a case fan, and a temperature, all set by the test.
     struct Desk {
         temp: Mutex<f32>,
-        programs: Mutex<Vec<String>>,
         lit: Mutex<HashMap<String, Light>>,
         asked: Mutex<HashMap<String, Option<u8>>>,
     }
@@ -2325,7 +2369,6 @@ mod tests {
         fn new() -> Arc<Desk> {
             Arc::new(Desk {
                 temp: Mutex::new(40.0),
-                programs: Mutex::default(),
                 lit: Mutex::default(),
                 asked: Mutex::default(),
             })
@@ -2362,9 +2405,6 @@ mod tests {
         fn set_light(&self, id: &str, light: Light) -> Result<(), String> {
             self.lit.lock().unwrap().insert(id.to_string(), light);
             Ok(())
-        }
-        fn processes(&self) -> Vec<String> {
-            self.programs.lock().unwrap().clone()
         }
         fn restore(&self) {}
     }
@@ -2444,32 +2484,30 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_follows_a_program_and_the_players_choice_comes_back_when_it_ends() {
+    fn a_profile_is_always_in_force_and_auto_is_the_one_nothing_was_set_on() {
         let desk = Desk::new();
-        let hub = Hub::start(desk.clone(), None);
+        let hub = Hub::start(desk, None);
         wait("loaded", || hub.snapshot().loaded);
+        assert_eq!(hub.profile_names().1.as_deref(), Some("auto"));
         hub.apply_profile("silent").unwrap();
-        assert!(hub.add_rule("C:\\Games\\Game.exe", "performance").is_ok());
-        assert!(hub.add_rule("x.exe", "nope").is_err());
-        assert!(hub.add_rule("", "silent").is_err());
-        assert_eq!(hub.rules()[0].process, "game.exe");
-        desk.programs.lock().unwrap().push("Game.EXE".into());
-        wait("performance", || hub.profile_names().1.as_deref() == Some("performance"));
-        desk.programs.lock().unwrap().clear();
-        wait("silent back", || hub.profile_names().1.as_deref() == Some("silent"));
-        // the player changed the profile while the program ran: it stays theirs
-        desk.programs.lock().unwrap().push("game.exe".into());
-        wait("performance again", || hub.profile_names().1.as_deref() == Some("performance"));
-        hub.apply_profile("balanced").unwrap();
-        desk.programs.lock().unwrap().clear();
-        std::thread::sleep(Duration::from_millis(1800));
-        assert_eq!(hub.profile_names().1.as_deref(), Some("balanced"));
-        hub.remove_rule("game.exe");
-        assert!(hub.rules().is_empty());
+        assert_eq!(hub.profile_names().1.as_deref(), Some("silent"));
+        // fans set one by one belong to no profile
+        let id = hub.snapshot().fans.iter().find(|f| f.controllable).map(|f| f.id.clone()).unwrap();
+        hub.set_fan_setting(
+            &id,
+            FanSetting {
+                mode: Mode::Fixed,
+                fixed: 70,
+                ..FanSetting::default()
+            },
+        );
+        assert_eq!(hub.profile_names().1, None);
+        hub.apply_profile("auto").unwrap();
+        assert_eq!(hub.profile_names().1.as_deref(), Some("auto"));
     }
 
     #[test]
-    fn scenes_follow_and_rules_survive_the_file() {
+    fn scenes_and_follow_survive_the_file() {
         let mut s = Settings::default();
         s.scenes.insert(
             "Night".into(),
@@ -2486,20 +2524,13 @@ mod tests {
             hot: [255, 0, 0],
         });
         s.follow_on = true;
-        s.rules.push(Rule {
-            process: "game.exe".into(),
-            profile: "balanced".into(),
-        });
         let back = Settings::from_json(&s.to_json());
         assert_eq!(back.scenes, s.scenes);
         assert_eq!(back.follow, s.follow);
         assert!(back.follow_on);
-        assert_eq!(back.rules, s.rules);
         // nonsense is left out
-        let odd = Settings::from_json(
-            &json!({"followOn": true, "rules": [{"process": 5}, {"process": "a|b", "profile": "x"}], "scenes": {"x": 3}}),
-        );
-        assert!(!odd.follow_on && odd.rules.is_empty());
+        let odd = Settings::from_json(&json!({"followOn": true, "scenes": {"x": 3}}));
+        assert!(!odd.follow_on);
     }
 
     #[test]
@@ -2523,6 +2554,7 @@ mod tests {
             assert!(s.settings.calibration.is_none() && s.settings.profile.as_deref() != Some("smart"));
             finish_benchmark(&mut s, Ok(cal));
             assert!(s.settings.calibration.is_some() && s.smart.error.is_none());
+            assert_eq!(s.settings.runs.len(), 1);
             assert_eq!(s.settings.profile.as_deref(), Some("smart"));
             assert!(s.settings.fans.get("case").is_some_and(|f| f.mode == Mode::Smart));
         }
