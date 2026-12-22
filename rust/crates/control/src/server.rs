@@ -56,7 +56,7 @@ pub struct Response {
 }
 
 impl Response {
-    fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Response {
+    pub(crate) fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Response {
         Response {
             status,
             content_type,
@@ -65,7 +65,7 @@ impl Response {
         }
     }
 
-    fn json(status: u16, v: Value) -> Response {
+    pub(crate) fn json(status: u16, v: Value) -> Response {
         Response::new(status, "application/json", v.to_string())
     }
 
@@ -293,9 +293,13 @@ pub fn state_json(app: &App) -> Value {
         "options": {"autostart": app.hub.options().0, "alerts": app.hub.options().1},
         "layout": {"settings": layout.to_json(), "case": crate::layout::catalog_json(), "advice": layout.advice().iter().map(|(slot, text)| json!({"slot": slot, "text": text})).collect::<Vec<_>>()},
         "terms": {"version": crate::hub::TERMS_VERSION, "accepted": app.hub.terms() == crate::hub::TERMS_VERSION, "text": crate::hub::NOTICE},
+        "power": power_json(app),
+        "remote": {"on": app.hub.remote().0, "pin": if app.hub.remote().0 { app.hub.remote().1 } else { String::new() }, "port": crate::remote::PORT, "addresses": crate::winapi::local_addresses()},
         "upkeep": app.hub.upkeep().iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
-        "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json())},
+        "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json()),
+                   "zones": app.hub.zone_follow().0, "dangerRed": app.hub.zone_follow().1,
+                   "presets": crate::automation::presets().iter().map(|p| json!({"id": p.id, "name": p.name, "rule": p.follow.to_json()})).collect::<Vec<_>>()},
         "monitors": app.hub.monitors().iter().map(|m| json!({"id": m.id, "name": m.name, "percent": m.percent})).collect::<Vec<_>>(),
         "check": checks_json(app, &snap),
         "facts": snap.facts.iter().map(|f| json!({"group": f.group, "label": f.label, "value": f.value})).collect::<Vec<_>>(),
@@ -304,6 +308,24 @@ pub fn state_json(app: &App) -> Value {
             "own": app.hub.profile_names().0,
             "current": app.hub.profile_names().1,
         },
+    })
+}
+
+/// What the PC draws and costs, what may keep it from resting, and the drives' health.
+fn power_json(app: &App) -> Value {
+    let (summary, reports) = app.hub.power();
+    let (price, currency) = app.hub.price();
+    let cost = |kwh: f64| (price > 0.0).then_some(kwh * price as f64);
+    json!({
+        "todayKwh": summary.today_kwh, "weekKwh": summary.week_kwh, "monthKwh": summary.month_kwh,
+        "todayCost": cost(summary.today_kwh), "weekCost": cost(summary.week_kwh), "monthCost": cost(summary.month_kwh),
+        "days": summary.days.iter().map(|(d, k)| json!({"day": d, "kwh": k})).collect::<Vec<_>>(),
+        "idleWatts": summary.idle_watts,
+        "price": price, "currency": currency,
+        "findings": crate::energy::idle_findings(&summary, &reports).iter().map(|(t, title, text)| json!({"tone": t.name(), "title": title, "text": text})).collect::<Vec<_>>(),
+        "startup": reports.startup.iter().map(|s| json!({"name": s.name, "command": s.command})).collect::<Vec<_>>(),
+        "uptime": reports.uptime,
+        "drives": reports.drives.iter().map(|d| d.to_json()).collect::<Vec<_>>(),
     })
 }
 
@@ -505,6 +527,46 @@ fn route(app: &App, req: &Request) -> Response {
             }
             app.hub.set_follow(follow, on);
             Response::ok()
+        }
+        ("POST", "/api/follow/zones") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let zones = v
+                .get("zones")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().filter_map(|(z, c)| Some((z.clone(), c.as_str()?.to_string()))).collect())
+                .unwrap_or_default();
+            app.hub
+                .set_zone_follow(zones, v.get("dangerRed").and_then(Value::as_bool).unwrap_or(true));
+            Response::ok()
+        }
+        ("POST", "/api/danger/preview") => {
+            app.hub.preview_danger();
+            Response::ok()
+        }
+        ("POST", "/api/remote") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            app.hub.set_remote(
+                v.get("on").and_then(Value::as_bool).unwrap_or(false),
+                v.get("newPin").and_then(Value::as_bool).unwrap_or(false),
+            );
+            Response::ok()
+        }
+        ("POST", "/api/price") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let price = v.get("price").and_then(Value::as_f64).unwrap_or(-1.0) as f32;
+            match app.hub.set_price(price, v.get("currency").and_then(Value::as_str).unwrap_or("")) {
+                Ok(()) => Response::ok(),
+                Err(why) => Response::error(400, &why),
+            }
         }
         ("POST", "/api/monitor") => {
             let v = match body_json(req) {
@@ -717,6 +779,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
+        429 => "Too Many Requests",
         _ => "Error",
     }
 }
@@ -797,6 +860,8 @@ pub const PORT: u16 = 47615;
 pub fn start(app: Arc<App>, token: String, preferred: u16) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", preferred)).or_else(|_| TcpListener::bind("127.0.0.1:0"))?;
     let port = listener.local_addr()?.port();
+    let remote_app = app.clone();
+    std::thread::spawn(move || remote_loop(remote_app));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let (app, token) = (app.clone(), token.clone());
@@ -804,6 +869,98 @@ pub fn start(app: Arc<App>, token: String, preferred: u16) -> std::io::Result<u1
         }
     });
     Ok(port)
+}
+
+/// What the remote view shows: the temperatures, the loads, the power and the fans, as text.
+fn remote_state(app: &App) -> Value {
+    let snap = app.hub.snapshot();
+    let tiles: Vec<Value> = snap
+        .sensors
+        .iter()
+        .filter(|s| {
+            [
+                "cpu-temp",
+                "cpu-load",
+                "cpu-power",
+                "gpu0-temp",
+                "gpu0-load",
+                "gpu0-power",
+                "total-power",
+                "ram-load",
+            ]
+            .contains(&s.id.as_str())
+        })
+        .map(|s| json!({"name": format!("{} {}", s.group, s.name), "text": s.text(), "hot": s.kind == Kind::Temp && s.value >= hub::HOT}))
+        .collect();
+    let fans: Vec<Value> = snap
+        .fans
+        .iter()
+        .map(|f| json!({"name": f.name, "text": match (f.rpm, f.percent) { (Some(r), Some(p)) => format!("{r} rpm, {p}%"), (Some(r), None) => format!("{r} rpm"), _ => "-".into() }}))
+        .collect();
+    json!({"tiles": tiles, "fans": fans})
+}
+
+/// The remote view: while it is on, a port on the local network answers the PIN page and the read-only state; when it is turned off the port is closed.
+fn remote_loop(app: Arc<App>) {
+    let gate = Arc::new(std::sync::Mutex::new(crate::remote::Gate::default()));
+    let mut listener: Option<TcpListener> = None;
+    loop {
+        let on = app.hub.remote().0;
+        match (on, listener.is_some()) {
+            (true, false) => {
+                listener = TcpListener::bind(("0.0.0.0", crate::remote::PORT)).ok().inspect(|l| {
+                    let _ = l.set_nonblocking(true);
+                });
+            }
+            (false, true) => listener = None,
+            _ => {}
+        }
+        let mut idle = true;
+        if let Some(l) = &listener {
+            while let Ok((stream, _)) = l.accept() {
+                idle = false;
+                let (app, gate) = (app.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    serve_remote(&app, &gate, stream)
+                });
+            }
+        }
+        if idle {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn serve_remote(app: &App, gate: &std::sync::Mutex<crate::remote::Gate>, stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let Ok(mut out) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(stream);
+    while let Some(req) = read_request(&mut reader) {
+        let (on, pin) = app.hub.remote();
+        let resp = if on {
+            crate::remote::respond(&mut gate.lock().unwrap(), &pin, &req, std::time::Instant::now(), new_token, || {
+                remote_state(app)
+            })
+        } else {
+            Response::new(404, "text/plain; charset=utf-8", "Not found.")
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n",
+            resp.status,
+            reason(resp.status),
+            resp.content_type,
+            resp.body.len()
+        );
+        for (k, v) in &resp.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        if out.write_all(head.as_bytes()).is_err() || out.write_all(&resp.body).is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1189,6 +1346,51 @@ mod tests {
         let bad = json!({"fans": {"nope": [{"face": "front", "flow": "intake"}]}});
         assert_eq!(status(&app, post("/api/layout", &bad.to_string())), 404);
         assert_eq!(status(&app, post("/api/layout", "not json")), 400);
+    }
+
+    #[test]
+    fn the_lights_rules_the_price_and_the_power_page_go_through_the_api() {
+        let app = app();
+        let zone = state_of(&app)["lights"][0]["id"].as_str().unwrap().to_string();
+        let ok = json!({"zones": {zone.clone(): "card", "gone": "nonsense"}, "dangerRed": false});
+        assert_eq!(status(&app, post("/api/follow/zones", &ok.to_string())), 200);
+        let f = state_of(&app)["follow"].clone();
+        assert_eq!(f["zones"][&zone], "card");
+        assert!(f["zones"].get("gone").is_none());
+        assert_eq!(f["dangerRed"], false);
+        assert!(f["presets"].as_array().unwrap().len() >= 3);
+        assert_eq!(status(&app, post("/api/danger/preview", "{}")), 200);
+        // a price: usable, or refused
+        assert_eq!(status(&app, post("/api/price", r#"{"price": 0.25, "currency": "$"}"#)), 200);
+        assert_eq!(status(&app, post("/api/price", r#"{"price": -3}"#)), 400);
+        assert_eq!(status(&app, post("/api/price", r#"{"currency": "x"}"#)), 400);
+        let p = state_of(&app)["power"].clone();
+        assert_eq!((p["price"].as_f64(), p["currency"].as_str()), (Some(0.25), Some("$")));
+        assert_eq!(p["days"].as_array().unwrap().len(), 30);
+        assert!(p["findings"].as_array().is_some_and(|f| !f.is_empty()));
+        assert!(p["drives"].is_array() && p["startup"].is_array());
+    }
+
+    #[test]
+    fn the_remote_view_has_a_pin_only_while_it_is_on_and_shows_no_controls() {
+        let app = app();
+        assert_eq!(state_of(&app)["remote"]["on"], false);
+        assert_eq!(state_of(&app)["remote"]["pin"], "");
+        assert_eq!(status(&app, post("/api/remote", r#"{"on": true}"#)), 200);
+        let r = state_of(&app)["remote"].clone();
+        let pin = r["pin"].as_str().unwrap().to_string();
+        assert_eq!((r["on"].clone(), pin.len(), r["port"].as_u64()), (json!(true), 6, Some(47616)));
+        // the same PIN while it stays on; a new one when asked
+        assert_eq!(status(&app, post("/api/remote", r#"{"on": true}"#)), 200);
+        assert_eq!(state_of(&app)["remote"]["pin"], pin.as_str());
+        assert_eq!(status(&app, post("/api/remote", r#"{"on": true, "newPin": true}"#)), 200);
+        assert_eq!(status(&app, post("/api/remote", r#"{"on": false}"#)), 200);
+        assert_eq!(state_of(&app)["remote"]["pin"], "");
+        // what the phone sees is text only: temperatures, loads, power and fans
+        let v = remote_state(&app);
+        assert!(v["tiles"].as_array().is_some_and(|t| !t.is_empty()));
+        assert!(v["fans"].as_array().is_some_and(|f| !f.is_empty()));
+        assert!(!v.to_string().contains("controllable"));
     }
 
     #[test]

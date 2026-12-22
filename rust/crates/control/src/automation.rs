@@ -41,6 +41,77 @@ impl Follow {
     }
 }
 
+/// A ready-made rule to pick for a light.
+pub struct Preset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub follow: Follow,
+}
+
+fn preset(id: &'static str, name: &'static str, sensor: &str, range: (f32, f32), cool: [u8; 3], hot: [u8; 3]) -> Preset {
+    Preset {
+        id,
+        name,
+        follow: Follow {
+            sensor: sensor.into(),
+            low: range.0,
+            high: range.1,
+            cool,
+            hot,
+        },
+    }
+}
+
+pub fn presets() -> Vec<Preset> {
+    vec![
+        preset(
+            "ice-fire",
+            "Ice to fire (processor)",
+            "cpu-temp",
+            (40.0, 80.0),
+            [0, 80, 255],
+            [255, 0, 0],
+        ),
+        preset(
+            "calm",
+            "Calm green to amber (processor)",
+            "cpu-temp",
+            (35.0, 75.0),
+            [0, 200, 80],
+            [255, 160, 0],
+        ),
+        preset(
+            "card",
+            "Blue to magenta (graphics card)",
+            "gpu0-temp",
+            (40.0, 85.0),
+            [0, 80, 255],
+            [255, 0, 160],
+        ),
+        preset(
+            "white-red",
+            "White to red (processor)",
+            "cpu-temp",
+            (40.0, 85.0),
+            [255, 255, 255],
+            [255, 0, 0],
+        ),
+    ]
+}
+
+/// The rule a light follows: the preset the player chose for it, none when it is left out (`off`), or the general rule.
+pub fn follow_of_zone(choice: Option<&str>, general: Option<&Follow>) -> Option<Follow> {
+    match choice {
+        Some("off") => None,
+        Some(id) => presets()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| p.follow)
+            .or_else(|| general.cloned()),
+        None => general.cloned(),
+    }
+}
+
 /// `a` at 0, `b` at 1, by channel; the result moves in steps of 8 so that a light is not told a new colour at every reading.
 pub fn blend(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
@@ -83,6 +154,21 @@ mod tests {
     fn a_small_change_of_temperature_does_not_change_the_colour() {
         let f = follow();
         assert_eq!(f.color(60.0), f.color(60.2));
+    }
+
+    #[test]
+    fn a_light_follows_its_own_preset_or_nothing_or_the_general_rule() {
+        let general = follow();
+        assert_eq!(follow_of_zone(None, Some(&general)), Some(general.clone()));
+        assert_eq!(follow_of_zone(Some("off"), Some(&general)), None);
+        assert_eq!(follow_of_zone(Some("card"), Some(&general)).unwrap().sensor, "gpu0-temp");
+        // a preset that is gone falls back to the general rule
+        assert_eq!(follow_of_zone(Some("gone"), Some(&general)), Some(general));
+        // every preset is a usable rule with its own id
+        let all = presets();
+        assert!(all.iter().all(|p| Follow::from_json(&p.follow.to_json()).is_some()));
+        let ids: std::collections::BTreeSet<&str> = all.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), all.len());
     }
 
     #[test]

@@ -89,6 +89,17 @@ pub fn open_running_ui() {
     }
 }
 
+/// The address of this PC on the local network, as a phone would reach it (nothing is sent: the system only says which address it would use).
+pub fn local_addresses() -> Vec<String> {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").and_then(|_| s.local_addr()))
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .map(|ip| vec![ip.to_string()])
+        .unwrap_or_default()
+}
+
 /// `n` bytes from the system's random source (the key of the interface is made of them).
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];

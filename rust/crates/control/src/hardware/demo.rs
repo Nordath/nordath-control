@@ -79,6 +79,38 @@ impl Hardware for Demo {
         Ok(())
     }
 
+    fn reports(&self) -> crate::reports::Reports {
+        use crate::reports::{DriveHealth, Reports, Startup};
+        Reports {
+            drives: vec![
+                DriveHealth {
+                    name: "Samsung SSD 990 PRO 1TB".into(),
+                    kind: "SSD".into(),
+                    health: "Healthy".into(),
+                    wear: Some(4),
+                    hours: Some(3120),
+                    errors: 0,
+                },
+                DriveHealth {
+                    name: "WD Blue 2TB".into(),
+                    kind: "HDD".into(),
+                    health: "Warning".into(),
+                    wear: None,
+                    hours: Some(31_400),
+                    errors: 3,
+                },
+            ],
+            startup: ["Steam", "Discord", "OneDrive", "Spotify"]
+                .iter()
+                .map(|n| Startup {
+                    name: n.to_string(),
+                    command: format!("C:\\Program Files\\{n}\\{n}.exe"),
+                })
+                .collect(),
+            uptime: Some(2 * 3600 + 410),
+        }
+    }
+
     fn facts(&self) -> Vec<super::Fact> {
         let f = |g: &str, l: &str, v: &str| super::Fact {
             group: g.into(),

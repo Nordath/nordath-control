@@ -39,6 +39,7 @@ const ICONS = {
   "mcp": "<path d=\"M12 8V4H8\" /><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\" /><path d=\"M2 14h2\" /><path d=\"M20 14h2\" /><path d=\"M15 13v2\" /><path d=\"M9 13v2\" />",
   "screens": "<rect width=\"20\" height=\"14\" x=\"2\" y=\"3\" rx=\"2\" /><line x1=\"8\" x2=\"16\" y1=\"21\" y2=\"21\" /><line x1=\"12\" x2=\"12\" y1=\"17\" y2=\"21\" />",
   "maintenance": "<path d=\"M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z\" />",
+  "power": "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\" />",
   "locate": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"22\" x2=\"18\" y1=\"12\" y2=\"12\" /><line x1=\"6\" x2=\"2\" y1=\"12\" y2=\"12\" /><line x1=\"12\" x2=\"12\" y1=\"6\" y2=\"2\" /><line x1=\"12\" x2=\"12\" y1=\"22\" y2=\"18\" />",
   "northstar": "<path d=\"M12 2l1.7 7.3L20 12l-6.3 2.7L12 22l-1.7-7.3L4 12l6.3-2.7z\" />",
   "arrow": "<path d=\"M5 12h14\" /><path d=\"m12 5 7 7-7 7\" />",
@@ -64,8 +65,9 @@ const PAGES = [
   { id: 'memory', label: 'Memory' },
   { id: 'storage', label: 'Storage' },
   { id: 'network', label: 'Network' },
+  { id: 'power', label: 'Power', sub: 'What the processor and the graphics card draw, what it costs, and what keeps the PC from resting.' },
   { id: 'board', label: 'Motherboard', sub: 'Temperatures, voltages and the power the PC draws.' },
-  { id: 'settings', label: 'Settings', group: 'App', sub: 'How Nordath Control starts, when it warns you, and which fan profile goes with which program.' },
+  { id: 'settings', label: 'Settings', group: 'App', sub: 'How Nordath Control starts, when it warns you, the setup file and the remote view.' },
   { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter, or a fan slower, than it used to be at the same load?' },
   { id: 'check', label: 'Self-check', sub: 'What works on this PC, what does not, and what to do about it.' },
   { id: 'mcp', label: 'MCP', sub: 'Let an AI assistant read your sensors and drive your fans and lights.' },
@@ -1476,7 +1478,33 @@ function followSection() {
     h('p', { class: 'note' }, 'Every light takes its colour from a temperature: the cool colour at or under the first value, the hot colour at or over the second, a blend between. Choosing a scene or turning this off gives the lights back to you.'),
     h('div', { class: 'field' }, h('label', null, 'Temperature'), sensor),
     h('div', { class: 'field' }, h('label', null, 'Cool at'), low, h('span', { class: 'value' }, '°C'), cool),
-    h('div', { class: 'field' }, h('label', null, 'Hot at'), high, h('span', { class: 'value' }, '°C'), hot));
+    h('div', { class: 'field' }, h('label', null, 'Hot at'), high, h('span', { class: 'value' }, '°C'), hot),
+    zoneRules(F), dangerRow(F));
+}
+
+// a ready-made rule, or none, for one light; "Same as above" keeps the general rule
+function zoneRules(F) {
+  if (state.lights.length < 2) return h('span');
+  const send = (zones) => api('/api/follow/zones', { zones, dangerRed: F.dangerRed });
+  const pick = (z) => h('select', { 'aria-label': 'Rule for ' + z.name, onchange: (e) => {
+    const zones = { ...F.zones };
+    if (e.target.value) zones[z.id] = e.target.value; else delete zones[z.id];
+    send(zones);
+  } }, [h('option', { value: '' }, 'Same as above'), h('option', { value: 'off', selected: F.zones[z.id] === 'off' }, 'Leave alone'),
+    ...F.presets.map((p) => h('option', { value: p.id, selected: F.zones[z.id] === p.id }, p.name))]);
+  return h('div', null, h('h3', null, 'Each light'),
+    h('p', { class: 'note' }, 'Give a light its own ready-made rule, or leave it out. This works while following a temperature is on.'),
+    ...state.lights.map((z) => h('div', { class: 'field' }, h('label', null, z.name), pick(z))));
+}
+
+// the lights go red and breathe while a warning lasts
+function dangerRow(F) {
+  const sw = h('button', { class: 'switch' + (F.dangerRed ? ' on' : ''), role: 'switch', 'aria-checked': F.dangerRed, 'aria-label': 'Red lights on a warning',
+    onclick: () => api('/api/follow/zones', { zones: F.zones, dangerRed: !F.dangerRed }) });
+  return h('div', { class: 'dev roomy' },
+    h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Red on a warning'),
+      h('div', { class: 's' }, 'Every light turns red and breathes while a warning lasts (a danger temperature, a fan that stopped, a part that slows down from the heat), then goes back to what it was.')),
+    h('button', { class: 'btn', onclick: () => api('/api/danger/preview') }, 'Preview'), sw);
 }
 
 // the brightness of the screens that answer on their cable (DDC/CI)
@@ -1508,6 +1536,50 @@ function maintenancePage(root) {
   for (const i of state.upkeep)
     root.append(h('div', { class: 'dev roomy check ' + tone[i.verdict] }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, i.verdict === 'learning' ? '·' : mark[tone[i.verdict]]),
       h('div', { class: 'meta' }, h('div', { class: 'n' }, i.key.startsWith('fan:') ? `${i.name}: ${fanWord[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${Math.round(i.delta)}% rpm at the same speed)` : ''}` : `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
+  const drives = state.power.drives;
+  root.append(h('section', { class: 'section' }, h('h2', null, 'Drives'),
+    h('p', { class: 'note' }, 'How healthy each drive says it is: Windows\' verdict, how much of an SSD\'s life is used, and errors the drive could not correct. Asked once an hour.')));
+  if (!drives.length) root.append(h('p', { class: 'note' }, 'Windows has not answered yet, or this PC does not tell. Give it a minute after the start.'));
+  for (const d of drives)
+    root.append(h('div', { class: 'dev roomy check ' + d.tone }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, mark[d.tone]),
+      h('div', { class: 'meta' }, h('div', { class: 'n' }, d.name + (d.kind ? ' (' + d.kind + ')' : '')), h('div', { class: 's' }, d.text))));
+  return () => {};
+}
+
+// ---------- power: what the PC draws, what it costs, what keeps it from resting
+const kwh = (v) => (v < 10 ? v.toFixed(2) : v.toFixed(1)) + ' kWh';
+function powerPage(root) {
+  const P = state.power;
+  const money = (v) => (v == null ? '' : ' - ' + P.currency + v.toFixed(2));
+  const stat = (label, v, cost) => h('div', { class: 'card' }, h('div', { class: 'name' }, label), h('div', { class: 'now' }, kwh(v) + money(cost)));
+  const price = h('input', { type: 'number', min: 0, max: 100, step: 0.01, value: P.price || '', placeholder: '0.00', 'aria-label': 'Price of a kilowatt-hour' });
+  const cur = h('input', { type: 'text', maxlength: 4, value: P.currency, 'aria-label': 'Currency sign', class: 'short' });
+  const save = () => api('/api/price', { price: +price.value || 0, currency: cur.value });
+  price.addEventListener('change', save); cur.addEventListener('change', save);
+  const W = 640, H = 150, L = 8, B = 22, n = P.days.length, max = Math.max(0.05, ...P.days.map((d) => d.kwh));
+  const bw = (W - L * 2) / n;
+  const chart = svg('svg', { class: 'benchchart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Energy used each of the last 30 days' });
+  P.days.forEach((d, i) => {
+    const hgt = (d.kwh / max) * (H - B - 12);
+    chart.append(svg('rect', { x: L + i * bw + 1, y: H - B - hgt, width: Math.max(1, bw - 2), height: hgt, fill: i === n - 1 ? '#f2a065' : '#6b6a60' }));
+  });
+  const label = (x, anchor, t) => { const el = svg('text', { class: 'ax', x, y: H - 6, 'text-anchor': anchor }); el.textContent = t; return el; };
+  chart.append(label(L, 'start', '30 days ago'), label(W - L, 'end', 'today'), label(W / 2, 'middle', 'most in a day: ' + kwh(max)));
+  root.append(h('section', { class: 'section' }, h('h2', null, 'Power'),
+    h('p', { class: 'note' }, 'The power the processor and the graphics card report, added up over time. Screens, drives and fans are not counted, so a wall meter will read more. Kept one figure a day for a year.'),
+    h('div', { class: 'statrow' }, stat('Today', P.todayKwh, P.todayCost), stat('Last 7 days', P.weekKwh, P.weekCost), stat('Last 30 days', P.monthKwh, P.monthCost)), chart,
+    h('div', { class: 'field' }, h('label', null, 'Price of a kilowatt-hour'), price, cur)));
+  const mark = { ok: '✓', warn: '!', fail: '✕' };
+  root.append(h('section', { class: 'section' }, h('h2', null, 'What keeps the PC from resting')));
+  const rows = [...P.findings];
+  const on = state.usb.devices.filter((d) => !d.blocked).length;
+  if (state.usb.loaded && on) rows.push({ tone: 'ok', title: `${on} USB device${on === 1 ? '' : 's'} connected and on`, text: 'Each one draws a little, and a device that wakes the PC from sleep can keep it from resting. Switch off what you do not use on the USB devices page.' });
+  if (P.uptime != null) rows.push({ tone: 'ok', title: 'On for ' + (P.uptime >= 86400 ? Math.floor(P.uptime / 86400) + ' days ' : '') + Math.floor((P.uptime % 86400) / 3600) + ' hours', text: 'Since Windows started. A restart now and then clears what programs leave running.' });
+  for (const r of rows)
+    root.append(h('div', { class: 'dev roomy check ' + r.tone }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, mark[r.tone]), h('div', { class: 'meta' }, h('div', { class: 'n' }, r.title), h('div', { class: 's' }, r.text))));
+  if (P.startup.length)
+    root.append(h('section', { class: 'section' }, h('h2', null, 'Starts with Windows'),
+      ...P.startup.map((x) => h('div', { class: 'dev' }, h('div', { class: 'meta' }, h('div', { class: 'n' }, x.name), h('div', { class: 's' }, x.command))))));
   return () => {};
 }
 
@@ -1619,11 +1691,24 @@ function settingsPage(root) {
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Setup file'),
       h('div', { class: 's' }, 'Saves where your fans are in the case, how many fans each header has and the Smart benchmark in a file, to keep as a backup or to take to another PC. Loading a file takes only what fits this PC: its fan headers, and the benchmark only if it was made on a PC with the same headers.')),
     h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: save }, 'Save to a file'), h('button', { class: 'btn', onclick: () => pick.click() }, 'Load a file'), pick)));
+  root.append(remoteRow());
   root.append(h('div', { class: 'dev roomy' },
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Restart'),
       h('div', { class: 's' }, 'Stops Nordath Control completely and starts it again: the drivers, the lights, the sensors and the tray are opened anew, and the fans are back on their profile a few seconds later. Use it when a fan, a light or a sensor stops answering.')),
     h('button', { class: 'btn danger', onclick: askRestart }, 'Restart')));
   return () => {};
+}
+
+// the page for a phone on the same network: off until switched on, opened with a PIN, read only
+function remoteRow() {
+  const R = state.remote;
+  const sw = h('button', { class: 'switch' + (R.on ? ' on' : ''), role: 'switch', 'aria-checked': R.on, 'aria-label': 'Remote view', onclick: () => api('/api/remote', { on: !R.on }) });
+  const where = R.addresses.length ? `http://${R.addresses[0]}:${R.port}` : `http://<the address of this PC>:${R.port}`;
+  return h('div', { class: 'dev roomy' },
+    h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Remote view'),
+      h('div', { class: 's' }, 'A page for a phone on your home network that shows the temperatures, the loads and the fans while you play. It only reads: it can change nothing. It is off until you switch it on, and it opens a port on your network only while it is on. The traffic is not encrypted, so use it only on a network you trust. Windows may ask to allow it through its firewall: allow it for private networks.'),
+      R.on ? h('div', { class: 's' }, `Open ${where} on the phone and enter the PIN ${R.pin}. Five wrong PINs lock it for five minutes.`) : null),
+    R.on ? h('button', { class: 'btn', onclick: () => api('/api/remote', { on: true, newPin: true }) }, 'New PIN') : null, sw);
 }
 
 // ---------- USB devices
@@ -1778,9 +1863,10 @@ function signature() {
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
     case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
     case 'mcp': return S.mcp.enabled + S.mcp.key;
-    case 'settings': return JSON.stringify(S.options);
+    case 'settings': return JSON.stringify(S.options) + JSON.stringify(S.remote);
     case 'check': return JSON.stringify(S.check);
-    case 'maintenance': return JSON.stringify(S.upkeep);
+    case 'maintenance': return JSON.stringify(S.upkeep) + JSON.stringify(S.power.drives);
+    case 'power': return JSON.stringify(S.power) + S.usb.devices.length;
     case 'screens': return S.monitors.map((m) => m.id).join();
     default: return JSON.stringify(S.usb.devices) + usbTab + S.usb.loaded;
   }
@@ -1801,7 +1887,7 @@ function render(force) {
     root.replaceChildren();
     const box = h('div', { class: 'wrap' });
     root.append(box);
-    const build = { dashboard, fans: fansPage, processor: processorPage, graphics: graphicsPage, memory: memoryPage, storage: storagePage, network: networkPage, board: boardPage, lighting: lightingPage, usb: usbPage, screens: screensPage, settings: settingsPage, maintenance: maintenancePage, check: checkPage, mcp: mcpPage }[page];
+    const build = { dashboard, fans: fansPage, processor: processorPage, graphics: graphicsPage, memory: memoryPage, storage: storagePage, network: networkPage, board: boardPage, lighting: lightingPage, usb: usbPage, screens: screensPage, settings: settingsPage, maintenance: maintenancePage, power: powerPage, check: checkPage, mcp: mcpPage }[page];
     mounted = { page, sig, update: build(box) };
     $('main').scrollTop = keep;
   }

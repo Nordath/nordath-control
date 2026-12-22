@@ -380,6 +380,24 @@ impl Hardware for System {
         out
     }
 
+    fn reports(&self) -> crate::reports::Reports {
+        use std::os::windows::process::CommandExt;
+        // one PowerShell run for the drives' reliability counters, the startup entries and the time since boot
+        const SCRIPT: &str = "$ErrorActionPreference='SilentlyContinue';\
+            $d=@(Get-PhysicalDisk|ForEach-Object{$r=$_|Get-StorageReliabilityCounter;[pscustomobject]@{name=$_.FriendlyName;media=[string]$_.MediaType;health=[string]$_.HealthStatus;wear=$r.Wear;hours=$r.PowerOnHours;readErrors=$r.ReadErrorsUncorrected;writeErrors=$r.WriteErrorsUncorrected}});\
+            $s=@(Get-CimInstance Win32_StartupCommand|ForEach-Object{[pscustomobject]@{name=$_.Name;command=$_.Command}});\
+            $u=[int]((Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds;\
+            ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{drives=$d;startup=$s;uptime=$u})";
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(o.stdout.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&o.stdout)).ok())
+            .map(|v| crate::reports::Reports::from_json(&v))
+            .unwrap_or_default()
+    }
+
     fn facts(&self) -> Vec<super::Fact> {
         let mut out = self.extra.lock().unwrap().facts();
         if let Some(nvml) = &self.nvml {

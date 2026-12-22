@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Home | Nordath Control</title>
+<link rel="stylesheet" href="/r.css">
+</head>
+<body>
+<main>
+  <h1>Nordath Control</h1>
+  <form id="login" hidden>
+    <p>Enter the PIN shown in Nordath Control, Settings, Remote view.</p>
+    <input id="pin" inputmode="numeric" autocomplete="one-time-code" maxlength="6" aria-label="PIN" placeholder="PIN">
+    <button type="submit">Open</button>
+    <p id="said" role="alert"></p>
+  </form>
+  <section id="view" hidden>
+    <p id="status"></p>
+    <div id="tiles"></div>
+    <h2>Fans</h2>
+    <div id="fans"></div>
+  </section>
+</main>
+<script src="/r.js"></script>
+</body>
+</html>

@@ -311,6 +311,12 @@ pub struct Settings {
     pub gpu_model: Option<Calibration>,
     /// Warnings (a Windows notification) are on unless the player turned them off.
     pub alerts_off: bool,
+    /// What a kilowatt-hour costs the player (0 until told) and the currency sign to show.
+    pub price_kwh: f32,
+    /// The remote view for a phone on the local network is off until the player turns it on; its PIN.
+    pub remote_on: bool,
+    pub remote_pin: String,
+    pub currency: String,
     /// Nordath Control starts with Windows.
     pub autostart: bool,
     /// Lights and, with them, a fan profile, kept under a name.
@@ -318,6 +324,10 @@ pub struct Settings {
     /// Lights that take their colour from a temperature (and whether they do now).
     pub follow: Option<Follow>,
     pub follow_on: bool,
+    /// What each light does when lights follow a temperature: a preset's id, or `off` to leave it alone; a light not named follows the general rule.
+    pub zone_follow: HashMap<String, String>,
+    /// The lights go red, breathing, while a warning lasts, unless the player turned it off.
+    pub danger_red_off: bool,
     /// Fans the player does not want to hear about (an empty header reads 0 RPM, and so does a fan that is out of the PC).
     pub ignored_fans: Vec<String>,
     /// How many fans the player says are on a header (one when nothing is said): the benchmark cannot count them, and they add to the noise.
@@ -346,11 +356,11 @@ impl Settings {
                "calibration": self.calibration.as_ref().map(Calibration::to_json),
                "runs": self.runs.iter().map(|r| json!({"cal": r.cal.to_json(), "placed": r.placed})).collect::<Vec<_>>(),
                "gpuModel": self.gpu_model.as_ref().map(Calibration::to_json),
-               "alertsOff": self.alerts_off, "autostart": self.autostart,
+               "alertsOff": self.alerts_off, "priceKwh": self.price_kwh, "remoteOn": self.remote_on, "remotePin": self.remote_pin, "currency": self.currency, "autostart": self.autostart,
                "scenes": self.scenes.iter().map(|(n, s)| (n.clone(), json!({
                    "lights": s.lights.iter().map(|(id, l)| (id.clone(), light_to_json(l))).collect::<serde_json::Map<String, Value>>(),
                    "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
-               "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on,
+               "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on, "zoneFollow": self.zone_follow, "dangerRedOff": self.danger_red_off,
                "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "layout": self.layout.to_json(), "terms": self.terms})
     }
 
@@ -403,6 +413,24 @@ impl Settings {
         }
         out.terms = v.get("terms").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
         out.alerts_off = v.get("alertsOff").and_then(Value::as_bool).unwrap_or(false);
+        out.remote_pin = v
+            .get("remotePin")
+            .and_then(Value::as_str)
+            .filter(|p| p.len() == 6 && p.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or("")
+            .to_string();
+        out.remote_on = !out.remote_pin.is_empty() && v.get("remoteOn").and_then(Value::as_bool).unwrap_or(false);
+        out.price_kwh = v
+            .get("priceKwh")
+            .and_then(Value::as_f64)
+            .filter(|p| p.is_finite() && (0.0..=100.0).contains(p))
+            .unwrap_or(0.0) as f32;
+        out.currency = v
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(|c| c.trim().chars().take(4).collect::<String>())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_default();
         out.autostart = v.get("autostart").and_then(Value::as_bool).unwrap_or(false);
         if let Some(lights) = v.get("lights").and_then(Value::as_object) {
             for (id, l) in lights {
@@ -435,6 +463,15 @@ impl Settings {
             .collect();
         out.follow = v.get("follow").and_then(Follow::from_json);
         out.follow_on = out.follow.is_some() && v.get("followOn").and_then(Value::as_bool).unwrap_or(false);
+        out.danger_red_off = v.get("dangerRedOff").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(map) = v.get("zoneFollow").and_then(Value::as_object) {
+            let known = crate::automation::presets();
+            for (zone, choice) in map {
+                if let Some(c) = choice.as_str().filter(|c| *c == "off" || known.iter().any(|p| p.id == *c)) {
+                    out.zone_follow.insert(zone.clone(), c.to_string());
+                }
+            }
+        }
         out
     }
 }
@@ -653,6 +690,8 @@ struct Shared {
     turned: std::collections::HashSet<String>,
     /// What each fan was last asked, and since when: a fan is judged only after it has run at one speed for a while.
     asked_since: HashMap<String, (Option<u8>, Instant)>,
+    /// Until when the lights show the danger colour for the player to see it (the preview button).
+    danger_preview: Option<Instant>,
     /// Set when something that is kept changed inside a step (the thread then writes the file).
     dirty: bool,
     smart: SmartState,
@@ -662,6 +701,9 @@ struct Shared {
     /// The temperature at the same load, a day at a time for a year (`maintenance.json`).
     upkeep: Maintenance,
     last_minutes_saved: Option<Instant>,
+    /// What the PC drew, day by day (`energy.json`), and what Windows said of the drives and the startup programs.
+    energy: crate::energy::Energy,
+    reports: crate::reports::Reports,
     /// The screens whose brightness can be set, read every half minute (it is slow).
     monitors: Vec<crate::hardware::Monitor>,
     monitors_at: Option<Instant>,
@@ -790,6 +832,16 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             .map_or(0, |d| d.as_secs());
         s.minutes.record(epoch, &kept);
         s.upkeep.record(epoch, &kept);
+        let watts = sensors.iter().find(|x| x.id == "total-power").map(|x| x.value).or_else(|| {
+            let all: Vec<f32> = sensors.iter().filter(|x| x.kind == Kind::Watts).map(|x| x.value).collect();
+            (!all.is_empty()).then(|| all.iter().sum())
+        });
+        if let Some(w) = watts {
+            let exact = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64());
+            s.energy.record(exact, w, sensor_value(&sensors, "cpu-load"));
+        }
         s.upkeep.record_fans(
             epoch,
             &fans
@@ -977,15 +1029,25 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
             }
         }
         let mut light_jobs = Vec::new();
-        let follow = s
-            .settings
-            .follow
-            .as_ref()
-            .filter(|_| s.settings.follow_on)
-            .and_then(|f| sensor_value(&sensors, &f.sensor).map(|v| f.color(v)));
+        // a warning that lasts (a danger temperature, a fan that stopped, a part that throttles) turns the lights red, breathing; so does the preview
+        let preview = s.danger_preview.is_some_and(|t| t > now);
+        let danger = preview || (!s.settings.alerts_off && !s.settings.danger_red_off && s.alerter.any_active());
         for zone in &lights {
             let mut want = s.settings.lights.get(&zone.id).copied();
-            if let Some(color) = follow {
+            let follow = if s.settings.follow_on {
+                crate::automation::follow_of_zone(s.settings.zone_follow.get(&zone.id).map(String::as_str), s.settings.follow.as_ref())
+                    .and_then(|f| sensor_value(&sensors, &f.sensor).map(|v| f.color(v)))
+            } else {
+                None
+            };
+            if danger {
+                want = Some(Light {
+                    effect: Effect::Breathing,
+                    color: [255, 0, 0],
+                    brightness: 100,
+                    ..want.unwrap_or_default()
+                });
+            } else if let Some(color) = follow {
                 let brightness = want.map_or(100, |l| l.brightness.max(30));
                 want = Some(Light {
                     effect: Effect::Static,
@@ -1134,6 +1196,13 @@ impl Hub {
             .map(|v| History::from_json(&v))
             .unwrap_or_default();
         let upkeep_path = store.as_ref().and_then(|p| p.parent()).map(|d| d.join("maintenance.json"));
+        let energy_path = store.as_ref().and_then(|p| p.parent()).map(|d| d.join("energy.json"));
+        let energy = energy_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map(|v| crate::energy::Energy::from_json(&v))
+            .unwrap_or_default();
         let upkeep = upkeep_path
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -1144,6 +1213,7 @@ impl Hub {
             settings,
             minutes,
             upkeep,
+            energy,
             ..Shared::default()
         }));
         let (wake, unsaved) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -1153,6 +1223,16 @@ impl Hub {
             wake: wake.clone(),
             unsaved: unsaved.clone(),
         };
+        // the drives' health and the startup programs: a slow question, asked a little after the start and then every hour
+        {
+            let (shared, hw) = (shared.clone(), hw.clone());
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(20));
+                let reports = hw.reports();
+                shared.lock().unwrap().reports = reports;
+                std::thread::sleep(Duration::from_secs(3600));
+            });
+        }
         std::thread::spawn(move || {
             let mut applied = Applied::default();
             loop {
@@ -1174,10 +1254,14 @@ impl Hub {
                         s.last_minutes_saved = Some(Instant::now());
                         let json = s.minutes.to_json().to_string();
                         let upkeep = s.upkeep.to_json().to_string();
+                        let energy = s.energy.to_json().to_string();
                         drop(s);
                         let _ = std::fs::write(path, json);
                         if let Some(path) = &upkeep_path {
                             let _ = std::fs::write(path, upkeep);
+                        }
+                        if let Some(path) = &energy_path {
+                            let _ = std::fs::write(path, energy);
                         }
                     }
                 }
@@ -1337,6 +1421,58 @@ impl Hub {
             return Err("that notice is not the current one".into());
         }
         self.shared.lock().unwrap().settings.terms = version;
+        self.changed();
+        Ok(())
+    }
+
+    /// What the PC drew, the idle findings, and what Windows said of the drives and the startup programs.
+    pub fn power(&self) -> (crate::energy::Summary, crate::reports::Reports) {
+        let today = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() / 86_400);
+        let s = self.shared.lock().unwrap();
+        (s.energy.summary(today), s.reports.clone())
+    }
+
+    /// Whether the remote view is on, and its PIN.
+    pub fn remote(&self) -> (bool, String) {
+        let s = self.shared.lock().unwrap();
+        (s.settings.remote_on, s.settings.remote_pin.clone())
+    }
+
+    /// Turns the remote view on or off; `new_pin` (or a first time) makes a fresh PIN, which ends every phone's session.
+    pub fn set_remote(&self, on: bool, new_pin: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if on && (new_pin || s.settings.remote_pin.is_empty()) {
+            s.settings.remote_pin = crate::remote::new_pin(&crate::winapi::random_bytes(48));
+        }
+        s.settings.remote_on = on && !s.settings.remote_pin.is_empty();
+        drop(s);
+        self.changed();
+    }
+
+    /// The price of a kilowatt-hour and its currency sign.
+    pub fn price(&self) -> (f32, String) {
+        let s = self.shared.lock().unwrap();
+        (
+            s.settings.price_kwh,
+            if s.settings.currency.is_empty() {
+                "€".into()
+            } else {
+                s.settings.currency.clone()
+            },
+        )
+    }
+
+    pub fn set_price(&self, price: f32, currency: &str) -> Result<(), String> {
+        if !price.is_finite() || !(0.0..=100.0).contains(&price) {
+            return Err("That is not a usable price.".into());
+        }
+        let currency: String = currency.trim().chars().take(4).collect();
+        let mut s = self.shared.lock().unwrap();
+        s.settings.price_kwh = price;
+        s.settings.currency = if currency.is_empty() { "€".into() } else { currency };
+        drop(s);
         self.changed();
         Ok(())
     }
@@ -1631,6 +1767,30 @@ impl Hub {
     pub fn follow(&self) -> (Option<Follow>, bool) {
         let s = self.shared.lock().unwrap();
         (s.settings.follow.clone(), s.settings.follow_on)
+    }
+
+    /// What each light does when lights follow a temperature, and whether a warning turns them red.
+    pub fn zone_follow(&self) -> (HashMap<String, String>, bool) {
+        let s = self.shared.lock().unwrap();
+        (s.settings.zone_follow.clone(), !s.settings.danger_red_off)
+    }
+
+    /// `zones`: a preset's id or `off` for a light; anything else puts it back on the general rule.
+    pub fn set_zone_follow(&self, zones: HashMap<String, String>, danger_red: bool) {
+        let known = crate::automation::presets();
+        let mut s = self.shared.lock().unwrap();
+        s.settings.zone_follow = zones
+            .into_iter()
+            .filter(|(_, c)| c == "off" || known.iter().any(|p| p.id == *c))
+            .collect();
+        s.settings.danger_red_off = !danger_red;
+        drop(s);
+        self.changed();
+    }
+
+    /// Shows the danger colour on the lights for a few seconds, so that the player knows what a warning will look like.
+    pub fn preview_danger(&self) {
+        self.shared.lock().unwrap().danger_preview = Some(Instant::now() + Duration::from_secs(5));
     }
 
     pub fn set_follow(&self, follow: Option<Follow>, on: bool) {
@@ -2470,7 +2630,7 @@ mod tests {
         };
         hub.set_follow(Some(follow), true);
         wait("cool", || desk.lit("a").is_some_and(|l| l.color == [0, 0, 255]));
-        *desk.temp.lock().unwrap() = 90.0;
+        *desk.temp.lock().unwrap() = 85.0;
         wait("hot", || desk.lit("b").is_some_and(|l| l.color == [255, 0, 0]));
         // off: the player's own light is back
         hub.set_all_lights(Light {
@@ -2481,6 +2641,40 @@ mod tests {
         wait("green", || desk.lit("a").is_some_and(|l| l.color == [0, 255, 0]));
         // a follow that is on with no sensor reading does nothing
         assert!(hub.follow().0.is_some() && !hub.follow().1);
+    }
+
+    #[test]
+    fn each_light_has_its_own_choice_and_a_danger_shows_red_and_the_preview_ends() {
+        let desk = Desk::new();
+        let hub = Hub::start(desk.clone(), None);
+        wait("loaded", || hub.snapshot().loaded);
+        let follow = Follow {
+            sensor: "cpu-temp".into(),
+            low: 40.0,
+            high: 80.0,
+            cool: [0, 0, 255],
+            hot: [255, 0, 0],
+        };
+        hub.set_follow(Some(follow), true);
+        // light b is left out; a keeps the general rule
+        hub.set_zone_follow(
+            HashMap::from([("b".to_string(), "off".to_string()), ("a".to_string(), "nonsense".to_string())]),
+            true,
+        );
+        assert_eq!(hub.zone_follow().0.len(), 1);
+        *desk.temp.lock().unwrap() = 85.0;
+        wait("a hot", || {
+            desk.lit("a").is_some_and(|l| l.color == [255, 0, 0] && l.effect == Effect::Static)
+        });
+        assert!(desk.lit("b").is_none_or(|l| l.color != [255, 0, 0] || l.effect != Effect::Static));
+        // the preview: every light red and breathing, then the rule again
+        hub.preview_danger();
+        wait("danger", || {
+            desk.lit("a").is_some_and(|l| l.effect == Effect::Breathing) && desk.lit("b").is_some_and(|l| l.effect == Effect::Breathing)
+        });
+        hub.shared.lock().unwrap().danger_preview = Some(Instant::now());
+        *desk.temp.lock().unwrap() = 45.0;
+        wait("over", || desk.lit("a").is_some_and(|l| l.effect == Effect::Static));
     }
 
     #[test]
@@ -2524,12 +2718,17 @@ mod tests {
             hot: [255, 0, 0],
         });
         s.follow_on = true;
+        s.zone_follow = HashMap::from([("a".to_string(), "card".to_string()), ("b".to_string(), "off".to_string())]);
+        s.danger_red_off = true;
         let back = Settings::from_json(&s.to_json());
+        assert_eq!(back.zone_follow, s.zone_follow);
+        assert!(back.danger_red_off);
         assert_eq!(back.scenes, s.scenes);
         assert_eq!(back.follow, s.follow);
         assert!(back.follow_on);
         // nonsense is left out
-        let odd = Settings::from_json(&json!({"followOn": true, "scenes": {"x": 3}}));
+        let odd = Settings::from_json(&json!({"followOn": true, "scenes": {"x": 3}, "zoneFollow": {"a": "nonsense", "b": "off"}}));
+        assert_eq!(odd.zone_follow.len(), 1);
         assert!(!odd.follow_on);
     }
 

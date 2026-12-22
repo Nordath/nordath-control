@@ -239,6 +239,11 @@ pub trait Hardware: Send + Sync {
         Vec::new()
     }
 
+    /// How healthy the drives are and what starts with Windows: slow (a PowerShell run), so the hub asks about once an hour, on a thread of its own.
+    fn reports(&self) -> crate::reports::Reports {
+        crate::reports::Reports::default()
+    }
+
     /// Gives every fan back to its device. Called when Nordath Control ends, so that nothing is left at a speed nobody is watching.
     fn restore(&self);
 }

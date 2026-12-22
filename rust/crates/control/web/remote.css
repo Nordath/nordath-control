@@ -1,0 +1,16 @@
+:root { color-scheme: dark; --ground: #0a0b0a; --card: #141716; --line: #2b302d; --text: #f4efe4; --muted: #a9a497; --ember: #f2a065; --danger: #d9705e; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--text); font: 16px/1.4 system-ui, sans-serif; }
+main { max-width: 640px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 20px; margin: 0 0 12px; }
+h2 { font-size: 14px; color: var(--muted); font-weight: 600; margin: 20px 0 8px; text-transform: uppercase; letter-spacing: .06em; }
+#tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.tile { background: var(--card); border: 1px solid var(--line); padding: 12px; }
+.tile .n { color: var(--muted); font-size: 13px; }
+.tile .v { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile.hot { border-color: var(--danger); }
+.tile.hot .v { color: var(--danger); }
+.row { display: flex; justify-content: space-between; background: var(--card); border: 1px solid var(--line); padding: 10px 12px; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+input { font: inherit; padding: 10px; width: 8em; background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 0; text-align: center; letter-spacing: .3em; }
+button { font: inherit; padding: 10px 16px; background: var(--ember); color: #000; border: 0; border-radius: 0; margin-left: 6px; }
+#status, #said { color: var(--muted); font-size: 13px; }
