@@ -44,6 +44,7 @@ fn main() {
     core.start();
 
     let quit_hardware = hardware.clone();
+    let (restart_hardware, restart_core) = (hardware.clone(), core.clone());
     let app = Arc::new(App {
         hub,
         core: core.clone(),
@@ -63,6 +64,15 @@ fn main() {
         quit: Box::new(move || {
             // the fans go back to their own curves: nobody is left to watch them
             quit_hardware.restore();
+            winapi::quit()
+        }),
+        restart: Box::new(move || {
+            // the new copy first: if it cannot start, nothing was touched
+            winapi::spawn_restart()?;
+            // the tray icon goes first, or it stays until the mouse passes over it; the fans go back to their own curves for the moment
+            restart_core.keep_tray(None);
+            restart_hardware.restore();
+            std::thread::sleep(std::time::Duration::from_millis(200));
             winapi::quit()
         }),
     });

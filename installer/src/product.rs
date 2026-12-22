@@ -41,7 +41,7 @@ impl Product {
         };
         let accent = s(&["accent"])?;
         if !(accent.len() == 7 && accent.starts_with('#') && accent[1..].bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err("product.json: \"accent\" must look like #2f8f5b".into());
+            return Err("product.json: \"accent\" must look like #b4561b".into());
         }
         let exe = s(&["exe"])?;
         if exe.contains(['/', '\\']) || !exe.ends_with(".exe") {
@@ -69,7 +69,7 @@ impl Product {
         })
     }
 
-    /// `#2f8f5b` as `47,143,91`, for the translucent accents of the page.
+    /// `#b4561b` as `180,86,27`, for the translucent accents of the page.
     pub fn accent_rgb(&self) -> String {
         let n = u32::from_str_radix(&self.accent[1..], 16).unwrap_or(0);
         format!("{},{},{}", (n >> 16) & 255, (n >> 8) & 255, n & 255)

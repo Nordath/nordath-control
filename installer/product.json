@@ -5,7 +5,7 @@
   "publisher": "Nordath",
   "icon": "icon.png",
   "exeIcon": "../rust/crates/control/assets/app.ico",
-  "accent": "#2f8f5b",
+  "accent": "#b4561b",
   "exe": "NordathControl.exe",
   "installFolder": "Nordath Control",
   "requires": "Windows 10 or 11",

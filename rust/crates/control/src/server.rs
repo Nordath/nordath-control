@@ -22,6 +22,8 @@ const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/app.css");
 const SCRIPT: &str = include_str!("../web/app.js");
 const ICON: &[u8] = include_bytes!("../assets/app.ico");
+/// Source Sans 3, the website's face (SIL Open Font License 1.1), from the website's own files.
+const FONT: &[u8] = include_bytes!("../web/fonts/SourceSans3-variable.woff2");
 
 /// A request is not read past these.
 const MAX_HEAD: usize = 16 * 1024;
@@ -34,6 +36,8 @@ pub struct App {
     pub mcp: Mcp,
     /// Ends the program (the tray's Exit does the same).
     pub quit: Box<dyn Fn() + Send + Sync>,
+    /// Ends the program and starts it again (every driver, light and sensor is opened anew). It only comes back when it could not start the new copy.
+    pub restart: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
 }
 
 pub struct Request {
@@ -255,6 +259,7 @@ pub fn state_json(app: &App) -> Value {
         .iter()
         .map(|z| json!({"id": z.id, "name": z.name, "device": z.device, "light": hub::light_to_json(&app.hub.light(z))}))
         .collect();
+    let layout = app.hub.layout();
     json!({
         "version": crate::VERSION,
         "loaded": snap.loaded,
@@ -284,6 +289,7 @@ pub fn state_json(app: &App) -> Value {
             "pumpFloor": snap.smart.pump_floor,
         },
         "options": {"autostart": app.hub.options().0, "alerts": app.hub.options().1},
+        "layout": {"settings": layout.to_json(), "drawing": layout.drawing()},
         "terms": {"version": crate::hub::TERMS_VERSION, "accepted": app.hub.terms() == crate::hub::TERMS_VERSION, "text": crate::hub::NOTICE},
         "upkeep": app.hub.upkeep().iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
@@ -333,6 +339,7 @@ fn route(app: &App, req: &Request) -> Response {
         ("GET", "/app.css") => Response::new(200, "text/css; charset=utf-8", STYLE),
         ("GET", "/app.js") => Response::new(200, "text/javascript; charset=utf-8", SCRIPT),
         ("GET", "/icon.ico") => Response::new(200, "image/x-icon", ICON),
+        ("GET", "/fonts/SourceSans3-variable.woff2") => Response::new(200, "font/woff2", FONT),
         ("GET", "/api/state") => Response::json(200, state_json(app)),
         ("POST", "/api/fan") => {
             let v = match body_json(req) {
@@ -398,6 +405,24 @@ fn route(app: &App, req: &Request) -> Response {
                 (Some(_), _) => Response::error(400, "Give how many fans this header drives."),
                 (None, _) => Response::error(404, "No such fan."),
             }
+        }
+        ("POST", "/api/layout") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let layout = crate::layout::Layout::from_json(&v);
+            // a header that is not a fan of this PC (or the pump, or a card's fan) has no place to say
+            let snap = app.hub.snapshot();
+            if let Some(id) = layout
+                .fans
+                .keys()
+                .find(|id| !fan_of(&snap.fans, id).is_some_and(|f| f.controllable && !f.pump))
+            {
+                return Response::error(404, &format!("{id} is not a case fan header of this PC."));
+            }
+            app.hub.set_layout(layout);
+            Response::ok()
         }
         ("POST", "/api/fan/test") => {
             let v = match body_json(req) {
@@ -639,6 +664,10 @@ fn route(app: &App, req: &Request) -> Response {
             (app.quit)();
             Response::ok()
         }
+        ("POST", "/api/restart") => match (app.restart)() {
+            Ok(()) => Response::ok(),
+            Err(why) => Response::error(500, &format!("Nordath Control could not start again: {why}")),
+        },
         ("GET", _) => Response::new(404, "text/plain; charset=utf-8", "Not found."),
         _ => Response::error(405, "Not allowed."),
     }
@@ -665,7 +694,7 @@ pub fn handle(app: &App, port: u16, token: &str, req: &Request) -> Response {
     };
     resp.headers.push((
         "Content-Security-Policy",
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             .into(),
     ));
     resp.headers.push(("X-Content-Type-Options", "nosniff".into()));
@@ -800,6 +829,7 @@ mod tests {
             core,
             mcp: Mcp::open("m".repeat(48), None),
             quit: Box::new(|| {}),
+            restart: Box::new(|| Ok(())),
         }
     }
 
@@ -910,6 +940,24 @@ mod tests {
         assert_eq!(v["hot"], 85.0);
         let csp = r.headers.iter().find(|(k, _)| *k == "Content-Security-Policy").unwrap();
         assert!(csp.1.contains("default-src 'none'"));
+    }
+
+    #[test]
+    fn the_page_wears_the_websites_face_from_inside_the_program() {
+        let app = app();
+        let font = handle(
+            &app,
+            PORT,
+            TOKEN,
+            &get("/fonts/SourceSans3-variable.woff2", &[("cookie", "nordath=k3y")]),
+        );
+        assert_eq!(font.status, 200);
+        assert_eq!(&font.body[..4], b"wOF2", "a woff2 file");
+        let css = String::from_utf8(handle(&app, PORT, TOKEN, &get("/app.css", &[("cookie", "nordath=k3y")])).body).unwrap();
+        assert!(css.contains("/fonts/SourceSans3-variable.woff2"));
+        // nothing is loaded from outside, and the font is allowed from the program itself
+        let csp = font.headers.iter().find(|(k, _)| *k == "Content-Security-Policy").unwrap();
+        assert!(csp.1.contains("font-src 'self'") && !csp.1.contains("http"));
     }
 
     #[test]
@@ -1113,6 +1161,53 @@ mod tests {
         assert_eq!(state_of(&app)["fans"][0]["ignored"], false);
         assert_eq!(status(&app, post("/api/fan/ignore", r#"{"id":"nope","ignore":true}"#)), 404);
         assert_eq!(status(&app, post("/api/fan/ignore", &json!({"id": id}).to_string())), 400);
+    }
+
+    #[test]
+    fn where_the_fans_are_is_kept_checked_and_shown() {
+        let app = app();
+        let state = state_of(&app);
+        let id = state["fans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["controllable"] == true && f["pump"] != true)
+            .map(|f| f["id"].as_str().unwrap().to_string())
+            .unwrap();
+        assert_eq!(state["layout"]["settings"]["gpu"], "horizontal");
+        let body = json!({"caseType": "fishtank", "gpu": "vertical",
+            "fans": {id.clone(): [{"face": "front", "flow": "intake", "angle": 20}, {"face": "top", "flow": "exhaust", "angle": 0}]}});
+        assert_eq!(status(&app, post("/api/layout", &body.to_string())), 200);
+        let now = state_of(&app);
+        assert_eq!(now["layout"]["settings"]["caseType"], "fishtank");
+        assert_eq!(now["layout"]["settings"]["fans"][id.as_str()].as_array().unwrap().len(), 2);
+        assert_eq!(now["layout"]["drawing"]["fans"].as_array().unwrap().len(), 2);
+        // two places on a header make it two fans
+        assert_eq!(
+            now["fans"].as_array().unwrap().iter().find(|f| f["id"] == id.as_str()).unwrap()["count"],
+            2
+        );
+        // a header that is not there is refused, and so is nonsense
+        let bad = json!({"fans": {"nope": [{"face": "front", "flow": "intake"}]}});
+        assert_eq!(status(&app, post("/api/layout", &bad.to_string())), 404);
+        assert_eq!(status(&app, post("/api/layout", "not json")), 400);
+    }
+
+    #[test]
+    fn a_restart_is_asked_through_the_program_and_a_failure_is_told() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let asked = Arc::new(AtomicBool::new(false));
+        let mut app = app();
+        assert_eq!(status(&app, post("/api/restart", "{}")), 200);
+        let flag = asked.clone();
+        app.restart = Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
+            Err("no such file".into())
+        });
+        let r = handle(&app, PORT, TOKEN, &post("/api/restart", "{}"));
+        assert!(asked.load(Ordering::SeqCst));
+        assert_eq!(r.status, 500);
+        assert!(String::from_utf8_lossy(&r.body).contains("no such file"));
     }
 
     #[test]

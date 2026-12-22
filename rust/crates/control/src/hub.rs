@@ -311,6 +311,8 @@ pub struct Settings {
     pub ignored_fans: Vec<String>,
     /// How many fans the player says are on a header (one when nothing is said): the benchmark cannot count them, and they add to the noise.
     pub fan_counts: HashMap<String, u8>,
+    /// Where the case's fans and the graphics card are: Smart uses it to share the cooling, to help a hot card and to keep the air balanced.
+    pub layout: crate::layout::Layout,
     /// The version of the notice (use at your own risk, no warranty) the player has accepted; 0 when none.
     pub terms: u32,
 }
@@ -338,7 +340,7 @@ impl Settings {
                    "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
                "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on,
                "rules": self.rules.iter().map(|r| json!({"process": r.process, "profile": r.profile})).collect::<Vec<_>>(),
-               "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "terms": self.terms})
+               "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "layout": self.layout.to_json(), "terms": self.terms})
     }
 
     /// Reads what `to_json` wrote; whatever does not make sense is left out, so an edited or old file never stops the program.
@@ -368,6 +370,9 @@ impl Settings {
                     out.fan_counts.insert(id.clone(), n as u8);
                 }
             }
+        }
+        if let Some(l) = v.get("layout") {
+            out.layout = crate::layout::Layout::from_json(l);
         }
         out.terms = v.get("terms").and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
         out.alerts_off = v.get("alertsOff").and_then(Value::as_bool).unwrap_or(false);
@@ -500,8 +505,8 @@ struct LoadGen {
     duty: Arc<AtomicU32>,
 }
 
-/// How long one busy-and-rest cycle of a load thread lasts.
-const LOAD_SLICE: Duration = Duration::from_millis(10);
+/// How long one busy-and-rest cycle of a load thread lasts. Long, because a sleep on Windows lasts a multiple of about 15 ms whatever it is asked.
+const LOAD_SLICE: Duration = Duration::from_millis(100);
 
 impl LoadGen {
     fn start() -> LoadGen {
@@ -530,16 +535,25 @@ impl Drop for LoadGen {
     }
 }
 
+/// How a slice is shared between working and resting. Almost all work is all work: a rest of a few microseconds would really last 15 ms and
+/// cut the load to a third of what was asked.
+fn plan(share: f32) -> (Duration, Duration) {
+    if share >= 0.98 {
+        return (LOAD_SLICE, Duration::ZERO);
+    }
+    let busy = LOAD_SLICE.mul_f32(share.max(0.0));
+    (busy, LOAD_SLICE - busy)
+}
+
 /// One load thread: busy for `duty` of every [`LOAD_SLICE`], resting for the rest, until `stop`.
 fn burn(stop: &AtomicBool, duty: &AtomicU32) {
     while !stop.load(Ordering::Relaxed) {
-        let share = duty.load(Ordering::Relaxed).min(1000) as f32 / 1000.0;
-        let busy = LOAD_SLICE.mul_f32(share);
+        let (busy, rest) = plan(duty.load(Ordering::Relaxed).min(1000) as f32 / 1000.0);
         if !busy.is_zero() {
             spin(Instant::now() + busy);
         }
-        if share < 1.0 {
-            std::thread::sleep(LOAD_SLICE - busy);
+        if !rest.is_zero() {
+            std::thread::sleep(rest);
         }
     }
 }
@@ -870,7 +884,17 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
                     count: s.settings.fan_counts.get(&f.id).copied().unwrap_or(1),
                 })
                 .collect();
-            for (h, speed) in headers.iter().zip(cal.allocate(&headers, p)) {
+            // where the fans are says how much each header does when the benchmark could not tell them apart
+            let mut cal = cal.clone();
+            if let Some(w) = s.settings.layout.weights_for(&cal, &headers) {
+                cal.weights = w;
+            }
+            let mut speeds = cal.allocate(&headers, p);
+            // and helps a hot graphics card, and keeps the air in and out balanced
+            s.settings
+                .layout
+                .shape(&cal, &headers, &mut speeds, sensor_value(&sensors, "gpu0-temp"));
+            for (h, speed) in headers.iter().zip(speeds) {
                 header_speeds.insert(h.id.clone(), speed);
             }
         }
@@ -1380,6 +1404,8 @@ impl Hub {
         let mut s = self.shared.lock().unwrap();
         s.settings.calibration = None;
         s.smart.controller = None;
+        // the fans were on Smart, which is gone with it: they go back to their devices
+        let _ = apply_profile_to(&mut s, "auto");
         drop(s);
         self.changed();
     }
@@ -1426,6 +1452,29 @@ impl Hub {
         drop(s);
         self.changed();
         Ok(())
+    }
+
+    pub fn layout(&self) -> crate::layout::Layout {
+        self.shared.lock().unwrap().settings.layout.clone()
+    }
+
+    /// Keeps where the fans are. A header's fans in the layout are how many fans it has: the count follows.
+    pub fn set_layout(&self, layout: crate::layout::Layout) {
+        let mut s = self.shared.lock().unwrap();
+        for (id, list) in &layout.fans {
+            let n = list.len().clamp(1, MAX_FANS as usize) as u8;
+            if n == 1 {
+                s.settings.fan_counts.remove(id);
+            } else {
+                s.settings.fan_counts.insert(id.clone(), n);
+            }
+        }
+        if s.settings.layout == layout {
+            return;
+        }
+        s.settings.layout = layout;
+        drop(s);
+        self.changed();
     }
 
     pub fn ignored_fans(&self) -> Vec<String> {
@@ -2515,5 +2564,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         stop.store(true, Ordering::Relaxed);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn forgetting_the_benchmark_puts_the_fans_back_on_auto() {
+        let hub = Hub::start(Arc::new(crate::hardware::Demo::new()), None);
+        // the thread reads the hardware once before the fans are known
+        for _ in 0..200 {
+            if hub.snapshot().loaded {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let cal = Calibration {
+            t0: 25.0,
+            resistance: vec![(30, 0.45), (55, 0.33), (100, 0.24)],
+            fans: Default::default(),
+            made: "today".into(),
+            weights: Default::default(),
+            pump_floor: smart::PUMP_MIN,
+        };
+        finish_benchmark(&mut hub.shared.lock().unwrap(), Ok(cal));
+        assert_eq!(hub.shared.lock().unwrap().settings.profile.as_deref(), Some("smart"));
+        hub.forget_calibration();
+        let s = hub.shared.lock().unwrap();
+        assert!(s.settings.calibration.is_none());
+        assert_eq!(s.settings.profile.as_deref(), Some("auto"));
+        assert!(!s.settings.fans.is_empty() && s.settings.fans.values().all(|f| f.mode == Mode::Auto));
+    }
+
+    #[test]
+    fn a_load_share_that_is_almost_full_is_full_and_no_rest_is_ever_tiny() {
+        // 0.999 is what a tenth added ten times can come to: it must not become a 15 ms sleep after 99.9 ms of work
+        for share in [1.0, 0.9999, 0.999, 0.98] {
+            assert_eq!(plan(share), (LOAD_SLICE, Duration::ZERO), "{share}");
+        }
+        assert_eq!(plan(0.5), (LOAD_SLICE / 2, LOAD_SLICE / 2));
+        assert_eq!(plan(0.0).0, Duration::ZERO);
+        let mut share = 0.0f32;
+        while share < 1.2 {
+            let (busy, rest) = plan(share);
+            assert!(rest.is_zero() || rest >= Duration::from_millis(2), "{share}: rest {rest:?}");
+            assert_eq!(busy + rest, if rest.is_zero() && share >= 1.0 { busy } else { LOAD_SLICE });
+            share += 0.0137;
+        }
+        // the share the hub reaches by tenths is full
+        let mut duty = smart::LOAD_START;
+        for _ in 0..10 {
+            duty = smart::next_duty(duty, 50.0);
+        }
+        assert!(plan(((duty * 1000.0) as u32) as f32 / 1000.0).1.is_zero(), "{duty}");
     }
 }

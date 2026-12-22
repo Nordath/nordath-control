@@ -12,6 +12,7 @@ pub mod hardware;
 pub mod history;
 pub mod http;
 pub mod hub;
+pub mod layout;
 pub mod maintenance;
 pub mod mcp;
 pub mod selfcheck;

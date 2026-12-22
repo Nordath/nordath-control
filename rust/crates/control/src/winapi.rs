@@ -150,6 +150,17 @@ mod tests {
     }
 }
 
+/// Starts a new copy of the program, which waits for this one to end (`--relaunch`) and opens no window (`--background`): the page that is open loads
+/// itself again. The caller then ends this process. Started from here, the copy has the same rights, so there is no prompt.
+pub fn spawn_restart() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::process::Command::new(exe)
+        .args(["--relaunch", "--background"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[cfg(windows)]
 pub use imp::*;
 #[cfg(not(windows))]
@@ -354,13 +365,13 @@ mod imp {
     const WIN_W: i32 = 440;
     // the address on top, then the notice of use (always shown: it is the same text as the one asked on the first start)
     const WIN_H: i32 = 430;
-    // the palette of web/app.css (warm stone, one accent), for what is drawn here and not by the page
-    const BACK: u32 = rgb(0x13, 0x13, 0x12);
-    const SIDE: u32 = rgb(0x0E, 0x0E, 0x0D);
-    const LINE: u32 = rgb(0x2E, 0x2D, 0x2A);
-    const ACCENT: u32 = rgb(0x2F, 0x8F, 0x5B);
-    const SOFT: u32 = rgb(0x92, 0x90, 0x8A);
-    const WHITE: u32 = rgb(0xEF, 0xEE, 0xEA);
+    // the palette of web/app.css (the website's: near-black, snow text, one orange), for what is drawn here and not by the page
+    const BACK: u32 = rgb(0x0A, 0x0B, 0x0A);
+    const SIDE: u32 = rgb(0x0A, 0x0B, 0x0A);
+    const LINE: u32 = rgb(0x2B, 0x30, 0x2D);
+    const ACCENT: u32 = rgb(0xF2, 0xA0, 0x65);
+    const SOFT: u32 = rgb(0xA9, 0xA4, 0x97);
+    const WHITE: u32 = rgb(0xF4, 0xEF, 0xE4);
 
     /// Where the address is drawn, and so where a click opens it.
     fn link_rect() -> RECT {
@@ -666,11 +677,11 @@ mod imp {
     const fn rgb(r: u8, g: u8, b: u8) -> u32 {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
-    const MENU_BG: u32 = rgb(0x1A, 0x1A, 0x18);
-    const MENU_HOVER: u32 = rgb(0x26, 0x26, 0x24);
-    const MENU_TEXT: u32 = rgb(0xEF, 0xEE, 0xEA);
-    const MENU_DANGER: u32 = rgb(0xF8, 0x71, 0x71);
-    const MENU_LINE: u32 = rgb(0x2E, 0x2D, 0x2A);
+    const MENU_BG: u32 = rgb(0x14, 0x17, 0x16);
+    const MENU_HOVER: u32 = rgb(0x1C, 0x20, 0x1E);
+    const MENU_TEXT: u32 = rgb(0xF4, 0xEF, 0xE4);
+    const MENU_DANGER: u32 = rgb(0xD9, 0x70, 0x5E);
+    const MENU_LINE: u32 = rgb(0x2B, 0x30, 0x2D);
 
     unsafe fn dpi_scale() -> f32 {
         let dc = GetDC(null_mut());

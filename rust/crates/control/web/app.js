@@ -80,6 +80,7 @@ let gone = false; // Nordath Control was told to quit from this page
 let lost = false; // Nordath Control does not answer
 let instance = null; // which run of the program the page is talking to: a new one means it was restarted (an update)
 let updating = false; // an update was seen installing
+let restarting = false; // the player asked for a restart
 
 async function api(path, body) {
   try {
@@ -173,6 +174,11 @@ function heat(el, s) {
   const row = el.closest('.reading');
   if (row) { row.classList.toggle('hot', hot); row.classList.toggle('warm', warm); }
 }
+// a fan's name, with how many fans are on its header when there are several
+function fanName(f) {
+  return f.count > 1 ? `${f.name} X${f.count}` : f.name;
+}
+
 function fanText(f) {
   const bad = f.health === 'stalled' ? '⚠ ' : f.health === 'weak' ? '⚠ ' : '';
   if (f.rpm != null) return `${bad}${f.rpm} RPM`;
@@ -312,7 +318,7 @@ function fanActions(f) {
 
 function openFan(id) {
   const f = state.fans.find((x) => x.id === id);
-  if (f) openPanel('fan:' + id, f.name, fanCard(f));
+  if (f) openPanel('fan:' + id, fanName(f), fanCard(f));
 }
 
 // the fan profiles: one click sets every fan Nordath Control can drive
@@ -483,7 +489,7 @@ function dashboard(root) {
   const usage = ['cpu-load', 'ram-load', 'disk-active'].map(L.by).concat(S.sensors.filter((s) => /^gpu\d+-load$/.test(s.id)));
   const rates = ['net-down', 'net-up'].map(L.by);
   const power = S.sensors.filter((s) => s.id === 'total-power' || /^(cpu-power|gpu\d+-power)$/.test(s.id));
-  const fanItem = (f) => ({ ref: reading(f.name, fanFmt(f)), fan: f.id });
+  const fanItem = (f) => ({ ref: reading(fanName(f), fanFmt(f)), fan: f.id });
   const fans = S.fans.map(fanItem);
   L.live.push(...fans);
   const fanSection = fans.length ? section('Fans', fans.map((i) => i.ref)) : null;
@@ -492,15 +498,95 @@ function dashboard(root) {
 }
 
 // ---------- the fans: the profiles, Smart cooling and every fan
+// ---------- where the fans are in the case
+const FACES = [['front', 'Front'], ['rear', 'Rear'], ['top', 'Top'], ['bottom', 'Bottom'], ['left', 'Left side'], ['right', 'Right side']];
+const CASES = [['tower', 'Tower'], ['fishtank', 'Fishtank (panoramic glass)'], ['open', 'Open frame']];
+const MOUNTS = [['horizontal', 'Flat on the board'], ['vertical', 'Vertical, on a riser'], ['none', 'No graphics card']];
+const MAX_FANS_PER_HEADER = 8;
+
+// the case seen from the side: front on the left, the rear on the right, and each fan with the way its air runs
+function layoutDrawing(d, kind) {
+  const W = 420, H = 250, X0 = 24, Y0 = 18, CW = 372, CH = 200;
+  const px = (x) => X0 + x * CW;
+  const py = (y) => Y0 + (1 - y) * CH;
+  const out = svg('svg', { class: 'caseview', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'The case seen from the side, with its fans and the way their air runs' });
+  out.append(svg('rect', { class: 'shell' + (kind === 'open' ? ' open' : ''), x: X0, y: Y0, width: CW, height: CH }));
+  if (kind === 'fishtank') out.append(svg('rect', { class: 'glass', x: X0 + 6, y: Y0 + 6, width: CW - 12, height: CH - 12 }));
+  const label = (x, y, text, cls) => { const t = svg('text', { x, y, class: cls || 'lbl', 'text-anchor': 'middle' }); t.textContent = text; return t; };
+  out.append(label(X0 + 18, H - 6, 'Front'), label(X0 + CW - 12, H - 6, 'Rear'));
+  const cpu = d.cpu;
+  out.append(svg('rect', { class: 'part', x: px(cpu[0]) - 14, y: py(cpu[1]) - 14, width: 28, height: 28 }), label(px(cpu[0]), py(cpu[1]) + 4, 'CPU', 'lbl on'));
+  if (d.gpu) out.append(svg('rect', { class: 'part', x: px(d.gpu[0]) - 46, y: py(d.gpu[1]) - 9, width: 92, height: 18 }), label(px(d.gpu[0]), py(d.gpu[1]) + 4, 'GPU', 'lbl on'));
+  const arrow = (x, y, dx, dy, cls) => {
+    const L = 38;
+    out.append(svg('line', { class: cls, x1: x - dx * L / 2, y1: y - dy * L / 2, x2: x + dx * L / 2, y2: y + dy * L / 2 }));
+    const tip = [x + dx * L / 2, y + dy * L / 2];
+    const side = [-dy, dx];
+    out.append(svg('polygon', { class: cls + ' head', points: [tip, [tip[0] - dx * 11 + side[0] * 6, tip[1] - dy * 11 + side[1] * 6], [tip[0] - dx * 11 - side[0] * 6, tip[1] - dy * 11 - side[1] * 6]].map((p) => p.join(',')).join(' ') }));
+  };
+  const names = [...new Set(d.fans.map((f) => f.header))];
+  for (const f of d.fans) {
+    const x = px(f.face === 'left' || f.face === 'right' ? f.aim : f.x), y = py(f.face === 'left' || f.face === 'right' ? 0.45 : f.y);
+    const sign = f.flow === 'intake' ? 1 : -1;
+    const cls = 'air ' + f.flow;
+    if (f.face === 'left' || f.face === 'right') {
+      // a side fan: its stream crosses the view, shown as a ring with a dot (toward the viewer) or a cross (away)
+      const toward = (f.face === 'left') !== (f.flow === 'intake');
+      out.append(svg('circle', { class: cls + ' ring', cx: x, cy: y, r: 13 }), toward ? svg('circle', { class: cls + ' head', cx: x, cy: y, r: 3 }) : svg('path', { class: cls, d: `M${x - 4} ${y - 4}L${x + 4} ${y + 4}M${x + 4} ${y - 4}L${x - 4} ${y + 4}` }));
+    } else {
+      out.append(svg('circle', { class: 'fanbody', cx: x, cy: y, r: 9 }));
+      arrow(x, y, f.dx * sign, -f.dy * sign, cls);
+    }
+    out.append(label(x, y - 14, String(names.indexOf(f.header) + 1)));
+  }
+  return out;
+}
+
+function layoutSection() {
+  const S = state;
+  const lay = S.layout.settings;
+  const headers = S.fans.filter((f) => f.controllable && !f.pump && f.zone !== 'gpu');
+  if (!headers.length) return null;
+  const send = (next) => api('/api/layout', next);
+  const edit = (change) => { const next = JSON.parse(JSON.stringify(lay)); change(next); send(next); };
+  const pick = (options, value, onchange, label) => h('select', { 'aria-label': label, onchange: (e) => onchange(e.target.value) }, options.map(([v, t]) => h('option', { value: v, selected: v === value }, t)));
+  const sec = h('section', { class: 'section layout' }, h('h2', null, 'Case layout'),
+    h('p', { class: 'note' }, 'Say where each fan is and which way its air runs. Smart uses it to share the cooling between headers, to help a hot graphics card and to keep the air in and out balanced. A header can have fans in different places.'));
+  sec.append(h('div', { class: 'field' }, h('label', null, 'Case'), pick(CASES, lay.caseType, (v) => edit((n) => { n.caseType = v; }), 'Case type'),
+    h('label', { class: 'second' }, 'Graphics card'), pick(MOUNTS, lay.gpu, (v) => edit((n) => { n.gpu = v; }), 'Graphics card position')));
+  sec.append(layoutDrawing(S.layout.drawing, lay.caseType));
+  sec.append(h('p', { class: 'hint2' }, 'Seen from the side, the front on the left. An arrow is the way the air runs; orange takes air in, grey sends it out. The number is the header\'s. A ring is a fan on a side panel: a dot sends air toward you, a cross away from you.'));
+  const names = Object.keys(lay.fans);
+  headers.forEach((f) => {
+    const list = lay.fans[f.id] || [];
+    const card = h('div', { class: 'card hdr' }, h('div', { class: 'head' }, h('div', { class: 'name' }, `${names.includes(f.id) ? names.indexOf(f.id) + 1 : '-'}  ${f.name}`),
+      h('button', { class: 'btn', disabled: list.length >= MAX_FANS_PER_HEADER, onclick: () => edit((n) => { (n.fans[f.id] = n.fans[f.id] || []).push({ face: 'front', flow: 'intake', angle: 0 }); }) }, list.length ? 'Add a fan' : 'Place its fans')));
+    list.forEach((p, k) => {
+      card.append(h('div', { class: 'field place' },
+        h('span', { class: 'idx' }, 'Fan ' + (k + 1)),
+        pick(FACES, p.face, (v) => edit((n) => { n.fans[f.id][k].face = v; }), 'Face of the case'),
+        pick([['intake', 'Takes air in'], ['exhaust', 'Sends air out']], p.flow, (v) => edit((n) => { n.fans[f.id][k].flow = v; }), 'Direction'),
+        h('label', { class: 'tilt' }, 'Tilt'),
+        h('input', { type: 'number', min: -90, max: 90, step: 5, value: p.angle, 'aria-label': 'Tilt in degrees', onchange: (e) => edit((n) => { n.fans[f.id][k].angle = Math.max(-90, Math.min(90, Math.round(+e.target.value || 0))); }) }),
+        h('span', { class: 'deg' }, '\u00b0'),
+        h('button', { class: 'chipx', title: 'Remove this fan', 'aria-label': 'Remove this fan', onclick: () => edit((n) => { n.fans[f.id].splice(k, 1); if (!n.fans[f.id].length) delete n.fans[f.id]; }) }, '\u00d7')));
+    });
+    if (!list.length) card.append(h('p', null, 'Not placed: Smart does not know where its fans are.'));
+    sec.append(card);
+  });
+  sec.append(h('p', { class: 'hint2' }, 'Tilt turns a fan from straight on: on the front or the rear, positive aims toward the top; on the top or the bottom, toward the rear; on a side panel, toward the rear of the case. Use it for an angled front, a fishtank\'s corner fans or a fan that leans toward the card.'));
+  return sec;
+}
+
 function fansPage(root) {
   const L = livePage(root);
   const S = state;
-  const fanItem = (f) => ({ ref: reading(f.name, fanFmt(f), fanActions(f)), fan: f.id });
+  const fanItem = (f) => ({ ref: reading(fanName(f), fanFmt(f), fanActions(f)), fan: f.id });
   const board = S.fans.filter((f) => f.zone !== 'cooler').map(fanItem);
   const cooling = S.fans.filter((f) => f.zone === 'cooler').map(fanItem);
   L.live.push(...board, ...cooling);
   const pbar = profileBar();
-  root.append(...[driverCard(), pbar && pbar.el, board.length ? section('Fan', board.map((i) => i.ref)) : null, cooling.length ? section('Cooling', cooling.map((i) => i.ref)) : null, !S.fans.length ? emptyCard('No fan', 'No fan Nordath Control can read was found.') : null].filter(Boolean));
+  root.append(...[driverCard(), pbar && pbar.el, board.length ? section('Fan', board.map((i) => i.ref)) : null, cooling.length ? section('Cooling', cooling.map((i) => i.ref)) : null, !S.fans.length ? emptyCard('No fan', 'No fan Nordath Control can read was found.') : null, layoutSection()].filter(Boolean));
   return () => {
     if (pbar) pbar.update();
     patchLive(L.live);
@@ -1126,6 +1212,21 @@ function mcpPage(root) {
 }
 
 // ---------- settings
+// a hard restart: the program ends and starts again; this page waits for it and loads itself
+function askRestart() {
+  local = {
+    title: 'Restart Nordath Control?',
+    text: 'Everything it drives is let go for a moment (the fans go back to their own curves), then opened again. This page loads itself when it is back.',
+    buttons: [{ label: 'Cancel' }, { label: 'Restart', danger: true, run: async () => {
+      restarting = true;
+      await api('/api/restart');
+      // an answer that is an error leaves the program running: the page does not go on waiting for it
+      setTimeout(() => { if (!lost) restarting = false; }, 10000);
+    } }],
+  };
+  renderOverlay();
+}
+
 function settingsPage(root) {
   const o = state.options;
   const row = (title, text, on, key) => {
@@ -1140,6 +1241,10 @@ function settingsPage(root) {
     h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Updates'),
       h('div', { class: 's' }, `You have version ${state.version}. Nordath Control looks at the releases only when you ask; nothing is downloaded or installed by itself.`)),
     h('button', { class: 'btn', onclick: () => api('/api/update/check') }, 'Check for updates')));
+  root.append(h('div', { class: 'dev roomy' },
+    h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Restart'),
+      h('div', { class: 's' }, 'Stops Nordath Control completely and starts it again: the drivers, the lights, the sensors and the tray are opened anew, and the fans are back on their profile a few seconds later. Use it when a fan, a light or a sensor stops answering.')),
+    h('button', { class: 'btn danger', onclick: askRestart }, 'Restart')));
   const names = [...state.profiles.builtin.filter((b) => b.key !== 'smart' || state.smart.made).map((b) => [b.key, b.name]), ...state.profiles.own.map((n) => [n, n])];
   const nameOf = (k) => (names.find((n) => n[0] === k) || [k, k])[1];
   const list = state.rules.map((r) => h('div', { class: 'dev roomy' }, h('div', { class: 'meta' }, h('div', { class: 'n' }, r.process), h('div', { class: 's' }, 'Fan profile: ' + nameOf(r.profile))),
@@ -1227,7 +1332,7 @@ function benchDialog() {
     sBusy.v.textContent = r.load ? 'On' : 'Off';
     gTemp.draw(history.get('cpu-temp') || [], null);
     gPower.draw(history.get('cpu-power') || [], 'zero');
-    fansBox.replaceChildren(...state.fans.filter((f) => f.controllable && f.zone !== 'gpu').map((f) => h('div', { class: 'bfan' }, h('span', { class: 'l' }, f.name), h('span', { class: 'v' }, f.rpm != null ? f.rpm + ' rpm' : '-'))));
+    fansBox.replaceChildren(...state.fans.filter((f) => f.controllable && f.zone !== 'gpu').map((f) => h('div', { class: 'bfan' }, h('span', { class: 'l' }, fanName(f)), h('span', { class: 'v' }, f.rpm != null ? f.rpm + ' rpm' : '-'))));
   }
   update();
   return { box, update };
@@ -1301,8 +1406,8 @@ function renderOverlay() {
 function signature() {
   const S = state;
   switch (page) {
-    case 'fans': return S.profiles.current + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
-    case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + S.fans.map((f) => f.id).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
+    case 'fans': return S.fans.map((f) => f.count).join('') + S.profiles.current + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings);
+    case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + S.fans.map((f) => f.id + f.count).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
     case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
     case 'mcp': return S.mcp.enabled + S.mcp.key;
@@ -1351,6 +1456,7 @@ async function poll() {
     if (instance && state.instance !== instance) {
       // another run of the program: after an update this page is the old one, so it loads the new one
       if (updating) sessionStorage.setItem('nordath-updated', state.version);
+      else if (restarting) sessionStorage.setItem('nordath-restarted', '1');
       location.reload();
       return;
     }
@@ -1364,6 +1470,11 @@ async function poll() {
     }
     remember();
     if (!gone) render();
+    if (sessionStorage.getItem('nordath-restarted')) {
+      sessionStorage.removeItem('nordath-restarted');
+      local = { title: 'Nordath Control restarted', text: 'The drivers, the lights, the sensors and the tray were opened anew.', buttons: [{ label: 'Close', primary: true }] };
+      renderOverlay();
+    }
     const updated = sessionStorage.getItem('nordath-updated');
     if (updated) {
       sessionStorage.removeItem('nordath-updated');
@@ -1374,7 +1485,9 @@ async function poll() {
     if (!gone && !lost) {
       lost = true;
       overlaySig = '';
-      $('#overlay').replaceChildren(updating
+      $('#overlay').replaceChildren(restarting
+        ? h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is restarting'), h('p', null, 'It starts again by itself and this page loads itself when it is back.'))
+        : updating
         ? h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is updating'), h('p', null, 'It restarts by itself and opens a new window. If this one does not come back, you can close it.'))
         : h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is not running'), h('p', null, 'Start it again, or open the window from its tray icon.')));
       $('#overlay').hidden = false;
