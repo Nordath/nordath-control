@@ -22,8 +22,8 @@ const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/app.css");
 const SCRIPT: &str = include_str!("../web/app.js");
 const ICON: &[u8] = include_bytes!("../assets/app.ico");
-/// Source Sans 3, the website's face (SIL Open Font License 1.1), from the website's own files.
-const FONT: &[u8] = include_bytes!("../web/fonts/SourceSans3-variable.woff2");
+/// Geist, the website's face (SIL Open Font License 1.1), from the website's own files.
+pub(crate) const FONT: &[u8] = include_bytes!("../web/fonts/Geist-variable.woff2");
 
 /// A request is not read past these.
 const MAX_HEAD: usize = 16 * 1024;
@@ -362,7 +362,7 @@ fn route(app: &App, req: &Request) -> Response {
         ("GET", "/app.css") => Response::new(200, "text/css; charset=utf-8", STYLE),
         ("GET", "/app.js") => Response::new(200, "text/javascript; charset=utf-8", SCRIPT),
         ("GET", "/icon.ico") => Response::new(200, "image/x-icon", ICON),
-        ("GET", "/fonts/SourceSans3-variable.woff2") => Response::new(200, "font/woff2", FONT),
+        ("GET", "/fonts/Geist-variable.woff2") => Response::new(200, "font/woff2", FONT),
         ("GET", "/api/state") => Response::json(200, state_json(app)),
         ("POST", "/api/fan") => {
             let v = match body_json(req) {
@@ -1104,16 +1104,11 @@ mod tests {
     #[test]
     fn the_page_wears_the_websites_face_from_inside_the_program() {
         let app = app();
-        let font = handle(
-            &app,
-            PORT,
-            TOKEN,
-            &get("/fonts/SourceSans3-variable.woff2", &[("cookie", "nordath=k3y")]),
-        );
+        let font = handle(&app, PORT, TOKEN, &get("/fonts/Geist-variable.woff2", &[("cookie", "nordath=k3y")]));
         assert_eq!(font.status, 200);
         assert_eq!(&font.body[..4], b"wOF2", "a woff2 file");
         let css = String::from_utf8(handle(&app, PORT, TOKEN, &get("/app.css", &[("cookie", "nordath=k3y")])).body).unwrap();
-        assert!(css.contains("/fonts/SourceSans3-variable.woff2"));
+        assert!(css.contains("/fonts/Geist-variable.woff2"));
         // nothing is loaded from outside, and the font is allowed from the program itself
         let csp = font.headers.iter().find(|(k, _)| *k == "Content-Security-Policy").unwrap();
         assert!(csp.1.contains("font-src 'self'") && !csp.1.contains("http"));

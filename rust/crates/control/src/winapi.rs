@@ -376,13 +376,13 @@ mod imp {
     const WIN_W: i32 = 440;
     // the address on top, then the notice of use (always shown: it is the same text as the one asked on the first start)
     const WIN_H: i32 = 430;
-    // the palette of web/app.css (the website's: near-black, snow text, one orange), for what is drawn here and not by the page
-    const BACK: u32 = rgb(0x0A, 0x0B, 0x0A);
-    const SIDE: u32 = rgb(0x0A, 0x0B, 0x0A);
-    const LINE: u32 = rgb(0x2B, 0x30, 0x2D);
-    const ACCENT: u32 = rgb(0xF2, 0xA0, 0x65);
-    const SOFT: u32 = rgb(0xA9, 0xA4, 0x97);
-    const WHITE: u32 = rgb(0xF4, 0xEF, 0xE4);
+    // the palette of web/app.css (the website's: near-black, near-white text, one blue), for what is drawn here and not by the page
+    const BACK: u32 = rgb(0x0B, 0x0B, 0x0E);
+    const SIDE: u32 = rgb(0x0B, 0x0B, 0x0E);
+    const LINE: u32 = rgb(0x2A, 0x2B, 0x32);
+    const ACCENT: u32 = rgb(0x9D, 0xB6, 0xFF);
+    const SOFT: u32 = rgb(0xA1, 0xA7, 0xB3);
+    const WHITE: u32 = rgb(0xF5, 0xF6, 0xF8);
 
     /// Where the address is drawn, and so where a click opens it.
     fn link_rect() -> RECT {
@@ -688,11 +688,11 @@ mod imp {
     const fn rgb(r: u8, g: u8, b: u8) -> u32 {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
-    const MENU_BG: u32 = rgb(0x14, 0x17, 0x16);
-    const MENU_HOVER: u32 = rgb(0x1C, 0x20, 0x1E);
-    const MENU_TEXT: u32 = rgb(0xF4, 0xEF, 0xE4);
-    const MENU_DANGER: u32 = rgb(0xD9, 0x70, 0x5E);
-    const MENU_LINE: u32 = rgb(0x2B, 0x30, 0x2D);
+    const MENU_BG: u32 = rgb(0x16, 0x17, 0x1C);
+    const MENU_HOVER: u32 = rgb(0x1F, 0x20, 0x27);
+    const MENU_TEXT: u32 = rgb(0xF5, 0xF6, 0xF8);
+    const MENU_DANGER: u32 = rgb(0xFF, 0x9D, 0x8F);
+    const MENU_LINE: u32 = rgb(0x2A, 0x2B, 0x32);
 
     unsafe fn dpi_scale() -> f32 {
         let dc = GetDC(null_mut());

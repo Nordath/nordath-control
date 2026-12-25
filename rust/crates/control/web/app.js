@@ -464,7 +464,7 @@ function benchHistory() {
   chart.append(svg('text', { x: 4, y: T + 10, class: 'ax' }, document.createTextNode(hi.toFixed(2))), svg('text', { x: 4, y: H - B, class: 'ax' }, document.createTextNode(lo.toFixed(2))));
   runs.forEach((r, i) => {
     const last = i === runs.length - 1;
-    chart.append(svg('polyline', { fill: 'none', stroke: last ? '#f2a065' : '#a9a497', 'stroke-width': last ? 2.5 : 1.5, 'stroke-opacity': last ? 1 : 0.35 + 0.4 * (i / runs.length), points: r.resistance.map(([p, v]) => `${x(p)},${y(v)}`).join(' ') }));
+    chart.append(svg('polyline', { fill: 'none', stroke: last ? '#9db6ff' : '#a1a7b3', 'stroke-width': last ? 2.5 : 1.5, 'stroke-opacity': last ? 1 : 0.35 + 0.4 * (i / runs.length), points: r.resistance.map(([p, v]) => `${x(p)},${y(v)}`).join(' ') }));
   });
   const at = (r, p) => { const pts = r.resistance; if (p <= pts[0][0]) return pts[0][1]; for (let i = 1; i < pts.length; i++) if (p <= pts[i][0]) return pts[i - 1][1] + ((pts[i][1] - pts[i - 1][1]) * (p - pts[i - 1][0])) / (pts[i][0] - pts[i - 1][0]); return pts[pts.length - 1][1]; };
   let note = 'This is the first benchmark kept. After a change (a new case layout, cleaning the dust, a new fan), run it again to see what it did.';
@@ -588,7 +588,7 @@ function dashboard(root) {
 // The case turns with the mouse; each fan of each header is a chip below the view, to drag onto one of the case's places. The places, the tilt of the
 // fans that are angled and where the processor and the card sit come from the program (`/api/state`, `layout.case`).
 const view = { yaw: -0.7, pitch: 0.42 }; // kept between the page's redraws
-const TINTS = ['#f2a065', '#d0cabc', '#3d8b58', '#c9922a', '#7fa8c9', '#d9705e', '#a9a497', '#c08adf'];
+const TINTS = ['#9db6ff', '#f5f6f8', '#83cc9b', '#e7a93c', '#5b7cff', '#f0604c', '#a1a7b3', '#c08adf'];
 const MOUNTS = [['horizontal', 'Flat on the board'], ['vertical', 'Upright, on a riser'], ['none', 'No graphics card']];
 const FAN_R = 0.5; // a 120 mm fan, in the case's units
 let layoutSelected = null; // the place of the fan whose choices are shown
@@ -602,7 +602,7 @@ function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
   const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
   const octx = overlay.getContext('2d');
   canvas.hits = [];
-  if (!gl) return { render() { octx.fillStyle = '#a9a497'; octx.font = '14px sans-serif'; octx.fillText('This window cannot draw in 3D (WebGL is off).', 20, 30); }, nearest: () => undefined };
+  if (!gl) return { render() { octx.fillStyle = '#a1a7b3'; octx.font = '14px "Geist", sans-serif'; octx.fillText('This window cannot draw in 3D (WebGL is off).', 20, 30); }, nearest: () => undefined };
   const [D, H, W] = cs.dims;
   const fx = lay.frontRight ? -1 : 1; // the front on the right of the view: the picture is mirrored
   // the view looks along +z with +x going left, so x is negated to keep the front on the left by default
@@ -677,14 +677,14 @@ function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
     later.push({ p: [0, -H / 2 - 0.3, 0], big: 1, draw: (a) => ring(a, [0, -H / 2 - 0.3, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0], 0, Math.max(D, W) * 0.72, rgb(0, 0, 0, 0.45), 0, 40) });
     // the frame, the feet and the panels
     const fr3 = 0.03, cs3 = [D / 2, H / 2, W / 2];
-    for (const sy of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [0, sy * cs3[1], sz * cs3[2]], [cs3[0], fr3, fr3], rgb(120, 124, 122));
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * cs3[0], 0, sz * cs3[2]], [fr3, cs3[1], fr3], rgb(120, 124, 122));
-    for (const sx of [-1, 1]) for (const sy of [-1, 1]) block(SOLID, [sx * cs3[0], sy * cs3[1], 0], [fr3, fr3, cs3[2]], rgb(120, 124, 122));
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * D * 0.4, -H / 2 - 0.12, sz * W * 0.4], [0.14, 0.12, 0.14], rgb(40, 43, 41));
+    for (const sy of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [0, sy * cs3[1], sz * cs3[2]], [cs3[0], fr3, fr3], rgb(109, 112, 121));
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * cs3[0], 0, sz * cs3[2]], [fr3, cs3[1], fr3], rgb(109, 112, 121));
+    for (const sx of [-1, 1]) for (const sy of [-1, 1]) block(SOLID, [sx * cs3[0], sy * cs3[1], 0], [fr3, fr3, cs3[2]], rgb(109, 112, 121));
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * D * 0.4, -H / 2 - 0.12, sz * W * 0.4], [0.14, 0.12, 0.14], rgb(42, 43, 50));
     const panel = (name, ctr, ax, hs, n, glass) => {
       const [u, v] = ax;
       const A = mul(u, hs[0] * 0.995), B = mul(v, hs[1] * 0.995);
-      later.push({ p: ctr, draw: (a) => quad(a, sub(sub(ctr, A), B), sub(add(ctr, A), B), add(add(ctr, A), B), add(sub(ctr, A), B), n, glass ? rgb(190, 210, 222, 0.085) : rgb(46, 52, 49, 0.3)) });
+      later.push({ p: ctr, draw: (a) => quad(a, sub(sub(ctr, A), B), sub(add(ctr, A), B), add(add(ctr, A), B), add(sub(ctr, A), B), n, glass ? rgb(190, 210, 222, 0.085) : rgb(42, 43, 50, 0.3)) });
       if (!glass && (name === 'front' || name === 'rear')) for (let i = -6; i <= 6; i++) line(LINES, add(sub(ctr, A), mul(B, i / 6)), add(add(ctr, A), mul(B, i / 6)), rgb(255, 255, 255, 0.08));
     };
     const gl2 = new Set(cs.glass);
@@ -698,23 +698,23 @@ function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
 
     // the motherboard stands against the right panel; the processor, its cooler and the memory are in front of it, the card in front of those
     const bz = (0.9 - 0.5) * W, bf = bz - 0.04; // the board's centre and the face the parts sit on
-    later.push({ p: [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], draw: (a) => block(a, [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], [D * 0.27, H * 0.35, 0.04], rgb(34, 46, 41, 0.62)) });
+    later.push({ p: [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], draw: (a) => block(a, [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], [D * 0.27, H * 0.35, 0.04], rgb(42, 43, 50, 0.62)) });
     const cp = world(cs.cpu[0], cs.cpu[1], 0.5);
-    block(SOLID, [cp[0], cp[1], bf - 0.2], [0.31, 0.31, 0.16], rgb(128, 132, 130));
+    block(SOLID, [cp[0], cp[1], bf - 0.2], [0.31, 0.31, 0.16], rgb(161, 167, 179));
     const cooler = [cp[0], cp[1], bf - 0.4 - 0.07];
-    fanModel(SOLID, cooler, [0, 0, -1], 0.26, '#5e6663');
+    fanModel(SOLID, cooler, [0, 0, -1], 0.26, '#6d7079');
     // the memory sits on the front side of the processor
-    for (const dx of [0.8, 1.0, 1.2]) block(SOLID, [cp[0] + fSide * dx, cp[1], bf - 0.1], [0.05, 0.55, 0.1], rgb(20, 22, 21));
-    block(SOLID, [world(0.88, 0.09, 0.5)[0], (0.09 - 0.5) * H, 0], [D * 0.11, H * 0.07, W * 0.28], rgb(26, 28, 27));
+    for (const dx of [0.8, 1.0, 1.2]) block(SOLID, [cp[0] + fSide * dx, cp[1], bf - 0.1], [0.05, 0.55, 0.1], rgb(22, 23, 28));
+    block(SOLID, [world(0.88, 0.09, 0.5)[0], (0.09 - 0.5) * H, 0], [D * 0.11, H * 0.07, W * 0.28], rgb(27, 28, 34));
     if (lay.gpu !== 'none') {
       if (lay.gpu === 'vertical') {
         const g = [world(cs.gpu.vertical[0], cs.gpu.vertical[1], 0.5)[0], (cs.gpu.vertical[1] - 0.5) * H, -W / 2 + 0.42];
-        block(SOLID, g, [1.05, 0.45, 0.14], rgb(70, 76, 72));
-        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1], g[2] - 0.14], [0, 0, -1], 0.31, '#8a8f8c'));
+        block(SOLID, g, [1.05, 0.45, 0.14], rgb(75, 78, 88));
+        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1], g[2] - 0.14], [0, 0, -1], 0.31, '#a1a7b3'));
       } else {
         const g = [world(cs.gpu.horizontal[0], cs.gpu.horizontal[1], 0.5)[0], (cs.gpu.horizontal[1] - 0.5) * H, bf - 0.5];
-        block(SOLID, g, [1.05, 0.16, 0.45], rgb(70, 76, 72));
-        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1] - 0.16, g[2]], [0, -1, 0], 0.31, '#8a8f8c'));
+        block(SOLID, g, [1.05, 0.16, 0.45], rgb(75, 78, 88));
+        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1] - 0.16, g[2]], [0, -1, 0], 0.31, '#a1a7b3'));
       }
     }
 
@@ -729,16 +729,16 @@ function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
         fanModel(SOLID, c, n, R, tn);
         // the air, in the way the fan faces or out the other way
         const a = sub(c, mul(n, flow * 0.15)), b = add(c, mul(n, flow * 1.05));
-        const colr = flow === 1 ? rgb(242, 160, 101) : rgb(201, 196, 182), dir = unit3(sub(b, a));
+        const colr = flow === 1 ? rgb(157, 182, 255) : rgb(195, 198, 206), dir = unit3(sub(b, a));
         const [pu, pv] = perp(dir);
         obox(SOLID, mul(add(a, b), 0.5), [pu, pv, dir], [0.03, 0.03, (dist3(a, b) - 0.25) / 2], colr);
         const tip = b, bs = sub(b, mul(dir, 0.28));
         for (let i = 0; i < 4; i++) { const t0 = (i / 4) * 2 * Math.PI, t1 = ((i + 1) / 4) * 2 * Math.PI; const p0 = add(bs, add(mul(pu, Math.cos(t0) * 0.1), mul(pv, Math.sin(t0) * 0.1))), p1 = add(bs, add(mul(pu, Math.cos(t1) * 0.1), mul(pv, Math.sin(t1) * 0.1))); vtx(SOLID, tip, dir, colr); vtx(SOLID, p0, dir, colr); vtx(SOLID, p1, dir, colr); }
-        if (layoutSelected === sl.id) circle(LINES, c, u, v, R * 1.35, hexc('#f2a065'));
+        if (layoutSelected === sl.id) circle(LINES, c, u, v, R * 1.35, hexc('#9db6ff'));
       } else {
-        later.push({ p: c, draw: (a) => ring(a, c, u, v, n, 0, R, target ? rgb(242, 160, 101, 0.4) : rgb(255, 255, 255, 0.07), 0, 28) });
-        circle(LINES, c, u, v, R, target ? hexc('#f2a065') : rgb(150, 146, 136, 0.7));
-        for (const [i, j] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) { const k = (i === 1 && j === 1) ? [-1, 1] : (i === -1 && j === 1) ? [-1, -1] : (i === -1 && j === -1) ? [1, -1] : [1, 1]; line(LINES, add(c, add(mul(u, i * R * 1.13), mul(v, j * R * 1.13))), add(c, add(mul(u, k[0] * R * 1.13), mul(v, k[1] * R * 1.13))), target ? hexc('#f2a065') : rgb(150, 146, 136, 0.5)); }
+        later.push({ p: c, draw: (a) => ring(a, c, u, v, n, 0, R, target ? rgb(157, 182, 255, 0.4) : rgb(255, 255, 255, 0.07), 0, 28) });
+        circle(LINES, c, u, v, R, target ? hexc('#9db6ff') : rgb(161, 167, 179, 0.7));
+        for (const [i, j] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) { const k = (i === 1 && j === 1) ? [-1, 1] : (i === -1 && j === 1) ? [-1, -1] : (i === -1 && j === -1) ? [1, -1] : [1, 1]; line(LINES, add(c, add(mul(u, i * R * 1.13), mul(v, j * R * 1.13))), add(c, add(mul(u, k[0] * R * 1.13), mul(v, k[1] * R * 1.13))), target ? hexc('#9db6ff') : rgb(161, 167, 179, 0.5)); }
       }
       const s = toScreen(c), s2 = toScreen(add(c, mul(u, R)));
       hits.push({ slot: sl, x: s[0], y: s[1], r: Math.max(Math.hypot(s2[0] - s[0], s2[1] - s[1]), 16) });
@@ -748,7 +748,7 @@ function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
 
     // draw
     gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.clearColor(0.039, 0.043, 0.039, 1); gl.clearDepth(1); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+    gl.clearColor(0.043, 0.043, 0.055, 1); gl.clearDepth(1); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.uniformMatrix4fv(uM, false, new Float32Array(mvp));
     const lt = unit3(add(add(mul(r, -0.5), mul(up, 0.85)), mul(f, -0.6)));
@@ -770,7 +770,7 @@ function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
     octx.setTransform(dpr, 0, 0, dpr, 0, 0);
     octx.clearRect(0, 0, w, h);
     octx.textAlign = 'center';
-    const say = (p, text, color, size) => { const q = toScreen(p); octx.fillStyle = color; octx.font = `700 ${size}px "Source Sans 3", sans-serif`; octx.fillText(text, q[0], q[1] + 4); };
+    const say = (p, text, color, size) => { const q = toScreen(p); octx.fillStyle = color; octx.font = `600 ${size}px "Geist", sans-serif`; octx.fillText(text, q[0], q[1] + 4); };
     const ember = col('--ember');
     say(world(0, 0, 0.5).map((v, i) => (i === 0 ? v + fSide * 0.9 : i === 1 ? -H / 2 - 0.1 : v)), 'FRONT', ember, 13);
     say(world(1, 0, 0.5).map((v, i) => (i === 0 ? v - fSide * 0.9 : i === 1 ? -H / 2 - 0.1 : v)), 'REAR', ember, 13);
@@ -958,7 +958,7 @@ function layoutSection() {
     h('span', { class: 'kname' }, fanLabel(hd)),
     h('span', { class: 'kplaced' }, `${(lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length} of ${hd.count} placed`),
     h('span', { class: 'krpm' }, hd.rpm == null ? '' : `${hd.rpm} RPM`)))));
-  sec.append(h('p', { class: 'hint2' }, 'An orange arrow takes air in, a grey one sends it out; click a placed fan to turn it round or take it out (to move one, take it out first). A header has as many fans as you say in its Settings (X2, X3...). Fans that stay unplaced count like the ones that are.'));
+  sec.append(h('p', { class: 'hint2' }, 'A blue arrow takes air in, a grey one sends it out; click a placed fan to turn it round or take it out (to move one, take it out first). A header has as many fans as you say in its Settings (X2, X3...). Fans that stay unplaced count like the ones that are.'));
   requestAnimationFrame(() => requestAnimationFrame(() => scene.render()));
   window.addEventListener('resize', redraw, { once: true });
   return sec;
@@ -1594,7 +1594,7 @@ function powerPage(root) {
   const chart = svg('svg', { class: 'benchchart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Energy used each of the last 30 days' });
   P.days.forEach((d, i) => {
     const hgt = (d.kwh / max) * (H - B - 12);
-    chart.append(svg('rect', { x: L + i * bw + 1, y: H - B - hgt, width: Math.max(1, bw - 2), height: hgt, fill: i === n - 1 ? '#f2a065' : '#6b6a60' }));
+    chart.append(svg('rect', { x: L + i * bw + 1, y: H - B - hgt, width: Math.max(1, bw - 2), height: hgt, fill: i === n - 1 ? '#9db6ff' : '#6d7079' }));
   });
   const label = (x, anchor, t) => { const el = svg('text', { class: 'ax', x, y: H - 6, 'text-anchor': anchor }); el.textContent = t; return el; };
   chart.append(label(L, 'start', '30 days ago'), label(W - L, 'end', 'today'), label(W / 2, 'middle', 'most in a day: ' + kwh(max)));

@@ -103,6 +103,7 @@ pub fn respond(
     let mut resp = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => Response::new(200, "text/html; charset=utf-8", PAGE),
         ("GET", "/r.css") => Response::new(200, "text/css; charset=utf-8", STYLE),
+        ("GET", "/r.woff2") => Response::new(200, "font/woff2", crate::server::FONT),
         ("GET", "/r.js") => Response::new(200, "text/javascript; charset=utf-8", SCRIPT),
         ("GET", "/r/state") if gate.allows(cookie_of(req), pin, now) => Response::json(200, state()),
         ("GET", "/r/state") => Response::json(401, json!({"error": "Enter the PIN."})),
@@ -131,7 +132,7 @@ pub fn respond(
     };
     resp.headers.push((
         "Content-Security-Policy",
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into(),
+        "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'".into(),
     ));
     resp.headers.push(("X-Content-Type-Options", "nosniff".into()));
     resp.headers.push(("Cache-Control", "no-store".into()));

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/style.css");
 const SCRIPT: &str = include_str!("../web/app.js");
+/// Geist, the website's face (SIL Open Font License 1.1).
+const FONT: &[u8] = include_bytes!("../web/Geist-variable.woff2");
 
 pub struct App {
     pub product: Product,
@@ -176,6 +178,7 @@ pub fn handle(app: &Arc<App>, mut stream: TcpStream) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/style.css") => respond(&mut stream, 200, "text/css", STYLE.as_bytes(), &[]),
         ("GET", "/app.js") => respond(&mut stream, 200, "text/javascript", SCRIPT.as_bytes(), &[]),
+        ("GET", "/Geist-variable.woff2") => respond(&mut stream, 200, "font/woff2", FONT, &[]),
         ("GET", "/icon.png") => respond(&mut stream, 200, "image/png", product::ICON, &[]),
         ("GET", "/api/state") => {
             let mut v = app.progress.lock().unwrap().to_json();
