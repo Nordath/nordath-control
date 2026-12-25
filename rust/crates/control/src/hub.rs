@@ -197,6 +197,7 @@ pub fn default_source<'a>(fan: &Fan, sensors: &'a [Sensor]) -> Option<&'a Sensor
 pub fn target(setting: &FanSetting, fan: &Fan, sensors: &[Sensor]) -> Option<u8> {
     match setting.mode {
         Mode::Auto => None,
+        Mode::Fixed if default_source(fan, sensors).is_some_and(|s| s.value >= HOT) => Some(100),
         Mode::Fixed => Some(setting.fixed.clamp(fan.floor, 100)),
         // the algorithm drives the case and cooler fans (see `smart_target`); a card's fans have no model, so they follow the usual curve
         Mode::Smart if fan.zone != Zone::Gpu => None,
@@ -1877,6 +1878,8 @@ mod tests {
         s.mode = Mode::Fixed;
         s.fixed = 5;
         assert_eq!(target(&s, &f, &cool), Some(30), "a fixed speed is never under the floor");
+        assert_eq!(target(&s, &f, &hot), Some(100), "hot means full speed whatever speed was fixed");
+        assert_eq!(target(&s, &f, &[]), Some(30), "a fixed speed needs no temperature");
         s.mode = Mode::Curve;
         s.curve = vec![(30.0, 0), (80.0, 60)];
         assert_eq!(target(&s, &f, &cool), Some(30));
