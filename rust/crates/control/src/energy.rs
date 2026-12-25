@@ -77,7 +77,7 @@ impl Energy {
             days: (today.saturating_sub(29)..=today)
                 .map(|d| (d, self.days.get(&d).map_or(0.0, |x| x.wh / 1000.0)))
                 .collect(),
-            idle_watts: (idle_s >= MIN_IDLE_SECONDS).then(|| (idle_wh * 3600.0 / idle_s) as f32),
+            idle_watts: (idle_s >= MIN_IDLE_SECONDS).then_some((idle_wh * 3600.0 / idle_s) as f32),
         }
     }
 

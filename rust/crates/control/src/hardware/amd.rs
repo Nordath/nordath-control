@@ -44,7 +44,7 @@ pub fn watts(before: u32, after: u32, seconds: f64, joules_per_step: f64) -> Opt
 /// The speed a core really ran at between two readings of its counters, given its nominal speed.
 pub fn effective_mhz(nominal_mhz: f64, aperf: (u64, u64), mperf: (u64, u64)) -> Option<f32> {
     let (da, dm) = (aperf.1.wrapping_sub(aperf.0), mperf.1.wrapping_sub(mperf.0));
-    (dm > 0).then(|| (nominal_mhz * da as f64 / dm as f64) as f32)
+    (dm > 0).then_some((nominal_mhz * da as f64 / dm as f64) as f32)
 }
 
 #[cfg(test)]
