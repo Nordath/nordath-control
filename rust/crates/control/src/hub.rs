@@ -243,18 +243,35 @@ pub fn effective(settings: &HashMap<String, FanSetting>, fans: &[Fan], sensors: 
 }
 
 /// The profiles that come with Nordath Control: `(key, name)`.
-pub const PROFILES: [(&str, &str); 5] = [
+pub const PROFILES: [(&str, &str); 7] = [
     ("smart", "Smart"),
     ("auto", "Auto"),
+    ("super silent", "Super Silent"),
     ("silent", "Silent"),
     ("balanced", "Balanced"),
     ("performance", "Performance"),
+    ("fixed", "Fixed"),
 ];
 
+/// The speed in a `fixed:<percent>` profile, the one speed for every fan (`fixed` alone is 50%). The speed is part of the name, so a scene
+/// or a restart brings the same one back.
+fn fixed_profile(key: &str) -> Option<u8> {
+    match key.strip_prefix("fixed")? {
+        "" => Some(FanSetting::default().fixed),
+        rest => rest.strip_prefix(':')?.parse().ok().filter(|p| *p <= 100),
+    }
+}
+
 /// The settings a built-in profile gives to every fan Nordath Control can drive. Auto hands them all back to their devices.
+/// Fixed gives every fan one speed and leaves a pump to its device: a speed that suits the fans could starve it.
+/// Super Silent keeps every fan at its minimum until the processor nears 80 degrees. Everything follows the processor, a cooler too (its liquid
+/// is far too hot long before it reads 80), but the graphics card: Smart lets its fans stop while it is cool, which a curve cannot.
 pub fn builtin_profile(key: &str, fans: &[Fan]) -> Option<HashMap<String, FanSetting>> {
+    let fixed = fixed_profile(key);
     let curve: Vec<(f32, u8)> = match key {
         "auto" | "smart" => Vec::new(),
+        _ if fixed.is_some() => Vec::new(),
+        "super silent" => vec![(70.0, 0), (80.0, 50), (85.0, 100)],
         "silent" => vec![(30.0, 20), (50.0, 30), (65.0, 45), (75.0, 65), (85.0, 100)],
         "balanced" => default_curve(),
         "performance" => vec![(30.0, 40), (45.0, 60), (60.0, 80), (70.0, 100)],
@@ -264,9 +281,16 @@ pub fn builtin_profile(key: &str, fans: &[Fan]) -> Option<HashMap<String, FanSet
         fans.iter()
             .filter(|f| f.controllable)
             .map(|f| {
-                let setting = if key == "smart" {
+                let quietest = key == "super silent";
+                let setting = if key == "smart" || (quietest && f.zone == Zone::Gpu) {
                     FanSetting {
                         mode: Mode::Smart,
+                        ..FanSetting::default()
+                    }
+                } else if let Some(percent) = fixed.filter(|_| !f.pump) {
+                    FanSetting {
+                        mode: Mode::Fixed,
+                        fixed: percent,
                         ..FanSetting::default()
                     }
                 } else if curve.is_empty() {
@@ -275,6 +299,7 @@ pub fn builtin_profile(key: &str, fans: &[Fan]) -> Option<HashMap<String, FanSet
                     FanSetting {
                         mode: Mode::Curve,
                         curve: curve.clone(),
+                        source: quietest.then(|| "cpu-temp".to_string()),
                         ..FanSetting::default()
                     }
                 };
@@ -1372,6 +1397,7 @@ impl Hub {
         let name = name.trim();
         if name.is_empty()
             || name.len() > 40
+            || fixed_profile(name).is_some()
             || PROFILES
                 .iter()
                 .any(|(k, n)| k.eq_ignore_ascii_case(name) || n.eq_ignore_ascii_case(name))
@@ -2054,6 +2080,58 @@ mod tests {
         for f in fans.iter().filter(|f| f.controllable) {
             assert!(target(&silent[&f.id], f, &sensors).is_none_or(|p| p >= f.floor));
         }
+    }
+
+    #[test]
+    fn the_fixed_profile_gives_every_fan_one_speed_and_leaves_the_pump() {
+        let fans = Demo::new().fans();
+        let fixed = builtin_profile("fixed:35", &fans).unwrap();
+        assert!(fans.iter().any(|f| f.controllable && f.pump));
+        for f in fans.iter().filter(|f| f.controllable) {
+            let s = &fixed[&f.id];
+            if f.pump {
+                assert_eq!(s.mode, Mode::Auto);
+            } else {
+                assert_eq!((s.mode, s.fixed), (Mode::Fixed, 35));
+            }
+        }
+        assert!(builtin_profile("fixed", &fans).unwrap().values().any(|s| s.fixed == 50));
+        for wrong in ["fixed:", "fixed:101", "fixed:-1", "fixed:x", "fixed35"] {
+            assert!(builtin_profile(wrong, &fans).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn super_silent_keeps_the_fans_at_their_minimum_until_the_processor_nears_80() {
+        let fans = Demo::new().fans();
+        let chosen = builtin_profile("super silent", &fans).unwrap();
+        // the liquid stays cool in every case: it is the processor that counts
+        let at = |f: &Fan, cpu: f32| target(&chosen[&f.id], f, &[temp("liquid-temp", 35.0), temp("cpu-temp", cpu)]);
+        for f in fans.iter().filter(|f| f.controllable) {
+            if f.zone == Zone::Gpu {
+                assert_eq!(chosen[&f.id].mode, Mode::Smart);
+                continue;
+            }
+            assert_eq!(at(f, 40.0), Some(f.floor));
+            assert_eq!(at(f, 70.0), Some(f.floor));
+            assert_eq!(at(f, 80.0), Some(f.floor.max(50)));
+            assert_eq!(at(f, HOT), Some(100));
+        }
+    }
+
+    #[test]
+    fn a_scene_brings_back_the_fixed_speed_it_kept() {
+        let hub = Hub::start(Arc::new(Demo::new()), None);
+        wait("loaded", || hub.snapshot().loaded);
+        let id = hub.snapshot().fans.iter().find(|f| f.controllable && !f.pump).unwrap().id.clone();
+        hub.apply_profile("fixed:35").unwrap();
+        hub.save_scene("Night").unwrap();
+        hub.apply_profile("fixed:80").unwrap();
+        assert_eq!(hub.fan_setting(&id).fixed, 80);
+        hub.apply_scene("Night").unwrap();
+        assert_eq!(hub.fan_setting(&id).fixed, 35);
+        assert_eq!(hub.profile_names().1.as_deref(), Some("fixed:35"));
+        assert!(hub.save_profile("fixed:60").is_err() && hub.save_profile("Fixed").is_err());
     }
 
     #[test]

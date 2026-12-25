@@ -250,6 +250,7 @@ ul.bullets { margin: 4px 0 8px; padding-left: 22px; color: var(--soft); font-siz
 .psave { margin-left: auto; display: flex; gap: 6px; }
 .psave input { width: 130px; background: rgba(0,0,0,.3); border: 1px solid var(--line); border-radius: 0; padding: 5px 8px; color: var(--text); font-size: 13px; }
 .psave .btn { padding: 5px 12px; font-size: 13px; }
+.fixedall { flex-basis: 100%; }
 .testrow { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
 .verdict { font-size: 12.5px; color: var(--soft); }
 .verdict.ok { color: var(--ok); }
@@ -290,8 +291,8 @@ ul.bullets { margin: 4px 0 8px; padding-left: 22px; color: var(--soft); font-siz
 /* the Smart chip: a star, grey until the benchmark has been run */
 .smartchip { display: inline-flex; align-items: center; gap: 6px; }
 .smartchip svg.star { width: 14px; height: 14px; }
-.smartchip:disabled { opacity: .45; cursor: not-allowed; border-color: transparent; color: var(--muted); }
-.smartchip:disabled:hover { border-color: transparent; color: var(--muted); }
+.chip:disabled { opacity: .45; cursor: not-allowed; border-color: transparent; color: var(--muted); }
+.chip:disabled:hover { border-color: transparent; color: var(--muted); }
 .smartwrap { display: inline-flex; }
 .dialog.bench .phead { display: flex; justify-content: space-between; align-items: center; }
 .dev.roomy .s { white-space: normal; line-height: 1.5; }

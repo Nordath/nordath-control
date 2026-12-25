@@ -335,6 +335,34 @@ function openFan(id) {
   if (f) openPanel('fan:' + id, fanName(f), fanCard(f));
 }
 
+// the profile that gives every fan one speed is named `fixed:<percent>`
+const fixedPercent = (key) => { const m = /^fixed(?::(\d+))?$/.exec(key || ''); return m && +(m[1] || 50); };
+const profileLabel = (key) => (fixedPercent(key) == null ? key : `Fixed (${fixedPercent(key)}%)`);
+let fixedLast = 50; // the speed the Fixed button gives: the last one chosen
+
+// one slider for every fan, shown while the Fixed profile is on
+function fixedRow() {
+  const fans = state.fans.filter((f) => f.controllable && !f.pump);
+  const min = Math.min(...fans.map((f) => f.floor));
+  const v = h('span', { class: 'value' });
+  const r = h('input', { type: 'range', min, max: 100, 'aria-label': 'Speed of every fan' });
+  const show = (p) => { r.value = p; v.textContent = r.value + '%'; };
+  let touched = 0;
+  const apply = () => api('/api/profile', { action: 'apply', name: 'fixed:' + r.value });
+  const send = throttle(apply, 200);
+  r.addEventListener('input', () => { touched = Date.now(); fixedLast = +r.value; v.textContent = r.value + '%'; send(); });
+  const update = () => {
+    const p = fixedPercent(state.profiles.current);
+    // an answer asked for before the last move would pull the slider back
+    if (p != null && Date.now() - touched > 2500) { fixedLast = p; show(p); }
+  };
+  update();
+  const pump = state.fans.some((f) => f.controllable && f.pump) ? ' The pump stays on its own curve.' : '';
+  const el = h('div', { class: 'fixedall' }, h('div', { class: 'field' }, h('label', null, 'All fans'), r, v),
+    h('p', { class: 'note' }, `A fan never goes under its own minimum, and goes to full speed at ${state.hot}°C.${pump}`));
+  return { el, update };
+}
+
 // the fan profiles: one click sets every fan Nordath Control can drive
 function profileBar() {
   if (!state.fans.some((f) => f.controllable)) return null;
@@ -353,28 +381,33 @@ function profileBar() {
   };
   const star = () => icon('northstar', 'star');
   const chip = (key, name, own) => {
-    const on = !running && p.current === key;
+    const on = !running && (key === 'fixed' ? fixedPercent(p.current) != null : p.current === key);
     if (key === 'smart') {
       const ready = !!state.smart.made;
       const b = h('button', { class: 'chip smartchip' + (on ? ' on' : ''), disabled: !ready, title: ready ? 'As quiet as the PC allows' : 'Run the benchmark first: Smart needs to learn this PC\'s cooling', onclick: () => choose(key) }, star(), name);
       return h('span', { class: 'smartwrap', title: ready ? '' : 'Run the benchmark first: Smart needs to learn this PC\'s cooling' }, b);
     }
-    const b = h('button', { class: 'chip' + (on ? ' on' : ''), onclick: () => choose(key) }, name);
+    const b = h('button', { class: 'chip' + (on ? ' on' : ''), title: { fixed: 'One speed for every fan', 'super silent': 'Every fan as slow as it can go; they speed up as the processor nears 80°C' }[key] || '', onclick: () => { if (key !== 'fixed') choose(key); else if (!on) choose('fixed:' + fixedLast); } }, name);
     if (!own) return b;
     const x = h('button', { class: 'chipx', title: 'Delete this profile', 'aria-label': 'Delete ' + name, onclick: (ev) => { ev.stopPropagation(); api('/api/profile', { action: 'delete', name: key }); } }, '×');
     return h('span', { class: 'chipwrap' + (on ? ' on' : '') }, b, x);
   };
   for (const b of p.builtin) bar.append(chip(b.key, b.name, false));
   for (const n of p.own) bar.append(chip(n, n, true));
-  // fans set one by one belong to no profile: say so, rather than leave none selected
-  if (!p.current && !running) bar.append(h('span', { class: 'chip on', title: 'The fans are set one by one' }, 'Custom'));
+  // fans set one by one belong to no profile: Custom lights up then, and is grey the rest of the time (there is nothing to choose)
+  const custom = !p.current && !running;
+  const why = custom ? 'The fans are set one by one' : 'Lights up when you change the settings of a fan yourself';
+  bar.append(h('span', { class: 'smartwrap', title: why }, h('button', { class: 'chip' + (custom ? ' on' : ''), disabled: !custom, 'aria-pressed': String(custom) }, 'Custom')));
   const name = h('input', { type: 'text', maxlength: 40, placeholder: 'Name', 'aria-label': 'Name of the profile' });
   const save = h('button', { class: 'btn', onclick: async () => { if (name.value.trim()) { await api('/api/profile', { action: 'save', name: name.value.trim() }); name.value = ''; } } }, 'Save these speeds');
   bar.append(h('span', { class: 'psave' }, name, save));
+  const fixed = !running && fixedPercent(p.current) != null && state.fans.some((f) => f.controllable && !f.pump) ? fixedRow() : null;
+  if (fixed) bar.append(fixed.el);
+  const updateFixed = () => { if (fixed) fixed.update(); };
   const sc = smartCard();
-  if (!sc) return { el: bar, update() {} };
+  if (!sc) return { el: bar, update: updateFixed };
   const box = h('div', { class: 'profilebox' }, bar, sc.el);
-  return { el: box, update: sc.update };
+  return { el: box, update() { updateFixed(); sc.update(); } };
 }
 
 // ---------- the Smart fan mode: a benchmark teaches Nordath Control this PC's cooling, then the fans follow what the processor is doing
@@ -1214,7 +1247,7 @@ function fanCard(fan) {
     body.append(tabs);
     if (setting.mode === 'auto') body.append(h('p', null, 'The device runs this fan on its own curve.'));
     if (setting.mode === 'smart') {
-      body.append(h('p', null, state.smart.made
+      body.append(h('p', null, fan.zone === 'gpu' ? 'The card runs its own fans while it is cool. Under load Nordath Control keeps them as slow as it can while the card stays around 75°C.' : state.smart.made
         ? "Nordath Control sets this fan as quietly as the processor's power allows (benchmark of " + state.smart.made + '). A short burst of work does not raise it.'
         : 'Run the benchmark on the Fans page first: until then the device runs this fan on its own curve.'));
       if (fan.pump) body.append(h('p', null, 'A pump never goes under ' + Math.max(fan.floor, state.smart.pumpFloor || 65) + '%.'));
@@ -1447,7 +1480,7 @@ function lightingPage(root) {
 function scenesSection() {
   const bar = h('div', { class: 'scenes' });
   for (const s of state.scenes) {
-    const b = h('button', { class: 'chip', title: s.profile ? 'The lights and the ' + s.profile + ' fan profile' : 'The lights', onclick: () => api('/api/scene', { action: 'apply', name: s.name }) }, s.name);
+    const b = h('button', { class: 'chip', title: s.profile ? 'The lights and the ' + profileLabel(s.profile) + ' fan profile' : 'The lights', onclick: () => api('/api/scene', { action: 'apply', name: s.name }) }, s.name);
     const x = h('button', { class: 'chipx', title: 'Delete this scene', 'aria-label': 'Delete ' + s.name, onclick: () => api('/api/scene', { action: 'delete', name: s.name }) }, '×');
     bar.append(h('span', { class: 'chipwrap' }, b, x));
   }
@@ -1858,7 +1891,7 @@ function renderOverlay() {
 function signature() {
   const S = state;
   switch (page) {
-    case 'fans': return (S.benchRuns || []).length + S.fans.map((f) => f.count).join('') + S.profiles.current + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings) + JSON.stringify(S.layout.advice) + layoutSelected;
+    case 'fans': return (S.benchRuns || []).length + S.fans.map((f) => f.count).join('') + (fixedPercent(S.profiles.current) == null ? S.profiles.current : 'fixed') + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings) + JSON.stringify(S.layout.advice) + layoutSelected;
     case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
     case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;

@@ -97,7 +97,7 @@ fn tools() -> Value {
         ),
         tool(
             "set_profile",
-            "Applies a fan profile to every fan Nordath Control can drive: auto, silent, balanced, performance, or one the player saved.",
+            "Applies a fan profile to every fan Nordath Control can drive: auto, smart (after the benchmark), super silent (every fan at its minimum until the processor nears 80 degrees), silent, balanced, performance, fixed:<percent> (one speed for every fan, such as fixed:40; pumps are left to their device), or one the player saved.",
             json!({"name": {"type": "string"}}),
             &["name"]
         ),

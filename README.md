@@ -45,7 +45,7 @@ Launch the `.exe`. Nordath Control lives in the tray and serves its interface to
 | Page | What it does |
 | --- | --- |
 | Dashboard | The state of the PC at a glance: the main temperatures, loads, power and fan speeds as graphs. A temperature that is high turns red |
-| Fans | A profile bar (Smart, Auto, Silent, Balanced, Performance, and your own), a curve or a fixed speed per fan, a link to follow another fan, a test and a locate button, an **Ignore** button for a fan that reads 0 RPM (an empty header), and a warning on a fan that stalls or turns weakly |
+| Fans | A profile bar (Smart, Auto, Super Silent, Silent, Balanced, Performance, Fixed with one slider for every fan, and your own), a curve or a fixed speed per fan, a link to follow another fan, a test and a locate button, an **Ignore** button for a fan that reads 0 RPM (an empty header), and a warning on a fan that stalls or turns weakly |
 | Lighting | Effect, colour and brightness of each light (the motherboard, the memory sticks, the ARGB headers, the liquid cooler, the keyboard); **scenes**; one colour for **every light**; lights that **follow a temperature** |
 | Screens | The brightness of the screens that accept it over their cable |
 | USB devices | Switch a device off so no application can read it. A controller keeps its power and its lights |
