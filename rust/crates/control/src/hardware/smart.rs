@@ -33,6 +33,8 @@ pub const OTHERS_LOW: u8 = 30;
 /// A header is never run under this share of the speed the cooling asks for: the case's air matters to what the processor's cooler cannot see
 /// (the graphics card, the memory, the drives).
 pub const SHARE_MIN: f32 = 0.5;
+/// Shares of the cooling that differ by less than this (of their sum) are taken as the benchmark not having told the headers apart.
+pub const APART: f32 = 0.1;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Calibration {
@@ -49,6 +51,8 @@ pub struct Calibration {
     pub weights: BTreeMap<String, f32>,
     /// The lowest speed Smart asks of the pump.
     pub pump_floor: u8,
+    /// The headers the player said blow through the AIO's radiator when it was made: they were tested together.
+    pub radiator: Vec<String>,
 }
 
 impl Calibration {
@@ -120,6 +124,7 @@ impl Calibration {
             made: String::new(),
             weights: BTreeMap::new(),
             pump_floor: PUMP_MIN,
+            radiator: Vec::new(),
         }
     }
 
@@ -196,6 +201,7 @@ impl Calibration {
             "made": self.made,
             "weights": self.weights,
             "pumpFloor": self.pump_floor,
+            "radiator": self.radiator,
         })
     }
 
@@ -244,6 +250,11 @@ impl Calibration {
                 .get("pumpFloor")
                 .and_then(serde_json::Value::as_u64)
                 .map_or(PUMP_MIN, |p| p.clamp(PUMP_LOW as u64, 100) as u8),
+            radiator: v
+                .get("radiator")
+                .and_then(serde_json::Value::as_array)
+                .map(|l| l.iter().filter_map(|id| Some(id.as_str()?.to_string())).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -333,6 +344,7 @@ pub fn fit(
         made,
         weights,
         pump_floor,
+        radiator: Vec::new(),
     })
 }
 
@@ -602,8 +614,8 @@ pub struct Order {
     pub fans: u8,
     /// The speed of the pump.
     pub pump: u8,
-    /// When set, only this fan header runs at `fans` and the others at [`OTHERS_LOW`].
-    pub only: Option<String>,
+    /// When set, only these fan headers run at `fans` and the others at [`OTHERS_LOW`]: one, or all those of the AIO's radiator.
+    pub only: Option<Vec<String>>,
     /// Whether the processor is loaded.
     pub load: bool,
 }
@@ -621,7 +633,7 @@ enum Phase {
     IdleMid,
     Map(usize),
     LoadLevel(usize),
-    /// A fan header on its own (an index into the headers found by the map).
+    /// A fan header on its own, or the radiator's together (an index into the groups found by the map).
     Header(usize),
     Pump,
     Cooldown,
@@ -697,8 +709,11 @@ pub struct Run {
     levels: Vec<(u8, f32, f32)>,
     map: BTreeMap<String, Vec<(u8, u32)>>,
     pumps: Vec<String>,
-    /// The fan headers that turn and are not the pump, once the map is known and when there are two or more.
-    headers: Vec<String>,
+    /// The fan headers that turn and are not the pump, once the map is known and when there are two or more: each on its own, except that those of the
+    /// AIO's radiator, which push the same air through it, are one group, tested first.
+    headers: Vec<Vec<String>>,
+    /// The headers with fans on the AIO's radiator, and how many each has there (the player says).
+    radiator: BTreeMap<String, usize>,
     has_pump: bool,
     extra: Extra,
     made: String,
@@ -736,8 +751,17 @@ pub enum Outcome {
 }
 
 impl Run {
+    /// A benchmark for a PC whose `radiator` headers (and how many fans of each) blow through its AIO's radiator.
+    pub fn with_radiator(made: String, radiator: BTreeMap<String, usize>) -> Run {
+        Run {
+            radiator,
+            ..Run::new(made)
+        }
+    }
+
     pub fn new(made: String) -> Run {
         Run {
+            radiator: BTreeMap::new(),
             phase: Phase::IdleMid,
             at: 0.0,
             elapsed: 0.0,
@@ -768,7 +792,16 @@ impl Run {
             Phase::IdleMid => "Measuring the PC at rest".to_string(),
             Phase::Map(i) => format!("Reading the fans at {}%", MAP_STEPS[i]),
             Phase::LoadLevel(i) => format!("Loading the processor, fans at {}%", LEVEL_ORDER[i]),
-            Phase::Header(i) => format!("Loading the processor, fan header {} of {} on its own", i + 1, self.headers.len()),
+            Phase::Header(i) if self.is_radiator(i) => "Loading the processor, the AIO's fans on their own".to_string(),
+            Phase::Header(i) => {
+                // the AIO's fans, when there are, come first and are not counted
+                let before = self.is_radiator(0) as usize;
+                format!(
+                    "Loading the processor, fan header {} of {} on its own",
+                    i + 1 - before,
+                    self.headers.len() - before
+                )
+            }
             Phase::Pump => format!("Loading the processor, pump at {PUMP_LOW}%"),
             Phase::Cooldown => "Cooling down".to_string(),
         };
@@ -786,6 +819,37 @@ impl Run {
             elapsed: self.elapsed,
             step,
             step_percent: ((self.at / self.duration()) * 100.0).clamp(0.0, 100.0) as u8,
+        }
+    }
+
+    fn is_radiator(&self, group: usize) -> bool {
+        self.headers
+            .get(group)
+            .and_then(|g| g.first())
+            .is_some_and(|id| self.radiator.contains_key(id))
+    }
+
+    /// Gives each header of the radiator its part of what they did together, by the number of its fans there. When nothing told the groups apart the shares
+    /// are left out: where the fans are says more (`layout::Layout::weights_for`).
+    fn share_radiator(&self, cal: &mut Calibration) {
+        cal.radiator = self.radiator.keys().cloned().collect();
+        if !self.is_radiator(0) || cal.weights.is_empty() {
+            return;
+        }
+        let (lo, hi) = cal
+            .weights
+            .values()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), w| (lo.min(*w), hi.max(*w)));
+        if hi - lo < APART {
+            cal.weights.clear();
+            return;
+        }
+        let group = &self.headers[0];
+        let Some(together) = cal.weights.remove(&group[0]) else { return };
+        let fans = |id: &String| self.radiator[id].max(1) as f32;
+        let all: f32 = group.iter().map(fans).sum();
+        for id in group {
+            cal.weights.insert(id.clone(), together * fans(id) / all);
         }
     }
 
@@ -908,7 +972,13 @@ impl Run {
                             .filter(|id| !self.pumps.contains(id) && turns(id))
                             .cloned()
                             .collect();
-                        self.headers = if found.len() >= 2 { found } else { Vec::new() };
+                        let (on, off): (Vec<String>, Vec<String>) = found.into_iter().partition(|id| self.radiator.contains_key(id));
+                        let groups: Vec<Vec<String>> = Some(on)
+                            .filter(|on| !on.is_empty())
+                            .into_iter()
+                            .chain(off.into_iter().map(|id| vec![id]))
+                            .collect();
+                        self.headers = if groups.len() >= 2 { groups } else { Vec::new() };
                         Phase::LoadLevel(0)
                     };
                 }
@@ -927,7 +997,7 @@ impl Run {
                 }
                 Phase::Header(i) => {
                     if let (Some(t), Some(p)) = (t, p) {
-                        self.extra.headers.push((self.headers[i].clone(), t, p));
+                        self.extra.headers.push((self.headers[i][0].clone(), t, p));
                     }
                     self.phase = self.after_headers(i + 1);
                 }
@@ -955,7 +1025,10 @@ impl Run {
                         ),
                         _ => Err("Not enough readings were taken.".into()),
                     };
-                    return Outcome::Done(result);
+                    return Outcome::Done(result.map(|mut cal| {
+                        self.share_radiator(&mut cal);
+                        cal
+                    }));
                 }
             }
             self.at = 0.0;
@@ -1009,6 +1082,7 @@ mod tests {
             made: String::new(),
             weights: Default::default(),
             pump_floor: PUMP_MIN,
+            radiator: Vec::new(),
         }
     }
 
@@ -1352,6 +1426,7 @@ mod tests {
             made: String::new(),
             weights: Default::default(),
             pump_floor: PUMP_MIN,
+            radiator: Vec::new(),
         };
         // 140 W cannot be held at 75 °C at any speed, and full speed gains under 3.5 degrees over a slow fan
         assert_eq!(m.needed_percent(140.0, TARGET, 0.0), 100.0);
@@ -1373,6 +1448,7 @@ mod tests {
             made: String::new(),
             weights: Default::default(),
             pump_floor: PUMP_MIN,
+            radiator: Vec::new(),
         };
         let mut c = Controller::new(40.0);
         // 140 W, 80 °C: warm, but nothing the fans can do much about
@@ -1398,7 +1474,7 @@ mod tests {
 
         fn speeds(order: &Order) -> (f32, f32) {
             match &order.only {
-                Some(id) if id == "a" => (order.fans as f32, OTHERS_LOW as f32),
+                Some(ids) if ids == &["a"] => (order.fans as f32, OTHERS_LOW as f32),
                 Some(_) => (OTHERS_LOW as f32, order.fans as f32),
                 None => (order.fans as f32, order.fans as f32),
             }
@@ -1465,6 +1541,59 @@ mod tests {
         let a = c.weights["a"];
         assert!((a - Rig::SHARE_A).abs() < 0.1, "{a}");
         assert!((c.weights["a"] + c.weights["b"] - 1.0).abs() < 0.01);
+    }
+
+    /// Three headers: `r1` (two fans) and `r2` (one) on the radiator, `case` elsewhere. `share` is what the radiator's do of the cooling, together.
+    fn run_aio(share: f32, fans_matter: bool) -> (Calibration, Vec<Vec<String>>) {
+        let mut run = Run::with_radiator("today".into(), BTreeMap::from([("r1".to_string(), 2), ("r2".to_string(), 1)]));
+        let mut order = run.first_order();
+        let (mut water, mut tried): (f32, Vec<Vec<String>>) = (28.0, Vec::new());
+        for _ in 0..4000 {
+            let speed = |id: &str| match &order.only {
+                Some(ids) if !ids.iter().any(|o| o == id) => OTHERS_LOW as f32,
+                _ => order.fans as f32,
+            };
+            let effective = share * (speed("r1") * 2.0 + speed("r2")) / 3.0 + (1.0 - share) * speed("case");
+            let watts = if order.load { 120.0 } else { 15.0 };
+            let rad = 0.16 - if fans_matter { (effective - 30.0) * (0.10 / 70.0) } else { 0.0 };
+            water += (25.0 + watts * rad - water) * (1.0 - (-1.0f32 / 60.0).exp());
+            let fans: Vec<FanRead> = ["case", "r1", "r2"]
+                .iter()
+                .map(|id| FanRead {
+                    id: id.to_string(),
+                    rpm: Some((speed(id) * 20.0) as u32),
+                    pump: false,
+                })
+                .collect();
+            match run.tick(1.0, water + watts * 0.2, watts, &fans) {
+                Outcome::Running(o) => {
+                    if let Some(only) = o.only.as_ref().filter(|only| tried.last() != Some(only)) {
+                        tried.push(only.clone());
+                        let text = run.progress().text;
+                        assert_eq!(text.contains("AIO"), only.len() == 2, "{text}");
+                        assert!(only.len() == 2 || text.contains("header 1 of 1"), "{text}");
+                    }
+                    order = o;
+                }
+                Outcome::Done(r) => return (r.expect("a model"), tried),
+            }
+        }
+        panic!("the benchmark did not end");
+    }
+
+    #[test]
+    fn the_fans_of_the_aio_are_tested_together_and_share_what_they_do() {
+        let (c, tried) = run_aio(0.8, true);
+        assert_eq!(tried, vec![vec!["r1".to_string(), "r2".into()], vec!["case".into()]]);
+        assert_eq!(c.radiator, vec!["r1".to_string(), "r2".into()]);
+        let (r1, r2) = (c.weights["r1"], c.weights["r2"]);
+        assert!((r1 + r2 - 0.8).abs() < 0.1, "{:?}", c.weights);
+        // two fans on one, one on the other
+        assert!((r1 - r2 * 2.0).abs() < 0.01, "{:?}", c.weights);
+        assert!((c.weights.values().sum::<f32>() - 1.0).abs() < 0.01);
+        assert_eq!(Calibration::from_json(&c.to_json()), Some(c));
+        // nothing told them apart: no share is made up, the places of the fans decide
+        assert!(run_aio(0.8, false).0.weights.is_empty());
     }
 
     #[test]
@@ -1669,6 +1798,7 @@ mod tests {
             made: String::new(),
             weights: BTreeMap::new(),
             pump_floor: PUMP_MIN,
+            radiator: Vec::new(),
         };
         let mut c = Controller::new(40.0);
         for _ in 0..300 {

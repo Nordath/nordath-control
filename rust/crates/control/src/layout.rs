@@ -10,9 +10,12 @@
 //! * a **boost** for the headers that face a graphics card that is hot, which the processor's model knows nothing about;
 //! * a **balance**: the air sent out is kept from far outrunning the air taken in, so the case stays at a slight positive pressure.
 //!
+//! A fan can also be on the radiator of a liquid cooler (an AIO), which only the player knows. The processor's heat then leaves through that fan: it does most
+//! of the cooling wherever it points, the balance never slows it, and the benchmark tests the radiator's fans together.
+//!
 //! Everything here is pure and tested.
 
-use crate::hardware::smart::{Calibration, Header};
+use crate::hardware::smart::{Calibration, Header, APART};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -26,8 +29,10 @@ const GPU_HELP_FROM: f32 = 60.0;
 const GPU_HELP_FULL: f32 = 80.0;
 /// The speed (percent) the fans that face the card are brought to at most, when it is at its hottest and they face it squarely.
 const GPU_HELP_SPEED: f32 = 75.0;
-/// Shares of the benchmark that differ by less than this (of their sum) are taken as the benchmark not having told the headers apart.
-const APART: f32 = 0.1;
+/// What a fan on the AIO's radiator does for the processor (a fan that points straight at it from close by would do 1).
+const RADIATOR_PULL: f32 = 1.0;
+/// What is left of the other fans' part when an AIO cools the processor: they only renew the air of the case.
+const BESIDE_RADIATOR: f32 = 0.25;
 /// The air sent out may be this much more than the air taken in.
 const BALANCE: f32 = 1.15;
 /// The air sent out should be at least this much of the air taken in, or the heat stays in the case.
@@ -71,11 +76,15 @@ pub struct Placement {
     pub at: Option<(f32, f32)>,
     /// The place it is in (a name from `slots`), for the page.
     pub slot: Option<String>,
+    /// It blows through the radiator of the processor's liquid cooler (an AIO).
+    pub aio: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub gpu: GpuMount,
+    /// How many fans the player says the graphics card has (1 to 3); the card is asked when nothing is said. Only the drawing depends on it.
+    pub gpu_fans: Option<u8>,
     /// The front of the case is on the right of the page's view instead of the left (how the player sees it: nothing in the cooling depends on it).
     pub front_right: bool,
     /// How many fans the player says each side of the case has, by row key (`front`, `top`, ...); a side not named has its usual number.
@@ -88,11 +97,21 @@ impl Default for Layout {
     fn default() -> Self {
         Layout {
             gpu: GpuMount::Horizontal,
+            gpu_fans: None,
             front_right: false,
             counts: BTreeMap::new(),
             fans: BTreeMap::new(),
         }
     }
+}
+
+/// Why what the player said of the AIO's fans and the benchmark do not go together.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Doubt {
+    /// The fans on the AIO are not the ones they were when the benchmark was made.
+    Changed,
+    /// This header, which is not on the AIO, cooled the processor clearly better than all of the AIO's fans.
+    Beaten(String),
 }
 
 type Point = (f32, f32);
@@ -122,7 +141,7 @@ struct Shape {
 const SHAPE: Shape = Shape {
     dims: (5.0, 5.2, 2.4),
     cpu: (0.62, 0.68, 0.74),
-    gpu_flat: (0.5, 0.3, 0.5),
+    gpu_flat: (0.5, 0.4, 0.5),
     gpu_upright: (0.5, 0.5, 0.16),
 };
 
@@ -268,6 +287,7 @@ pub struct Resolved {
     pub axis: Point,
     /// Where a side fan aims along the case (x), for the side panels.
     pub aim: f32,
+    pub aio: bool,
 }
 
 /// What a header's fans do for the two parts, added up over its fans (three fans facing the card move three times the air).
@@ -346,6 +366,7 @@ impl Layout {
                 at,
                 axis,
                 aim,
+                aio: p.aio,
             });
         }
         out
@@ -404,14 +425,40 @@ impl Layout {
         pulls
     }
 
+    /// The headers with fans on the AIO's radiator, and how many each has there.
+    pub fn radiator(&self) -> BTreeMap<String, usize> {
+        self.fans
+            .iter()
+            .map(|(id, list)| (id.clone(), list.iter().filter(|p| p.aio).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
+    /// What the benchmark in force says of the AIO's fans, when something is to be done about it.
+    pub fn radiator_doubt(&self, cal: &Calibration) -> Option<Doubt> {
+        let now = self.radiator();
+        if !now.keys().eq(cal.radiator.iter()) {
+            return Some(Doubt::Changed);
+        }
+        let (on, off): (Vec<_>, Vec<_>) = cal.weights.iter().partition(|(id, _)| now.contains_key(*id));
+        let together: f32 = on.iter().map(|(_, w)| **w).sum();
+        let (best, share) = off.into_iter().max_by(|a, b| a.1.total_cmp(b.1))?;
+        (!on.is_empty() && *share > together + APART).then(|| Doubt::Beaten(best.clone()))
+    }
+
     /// What each header's placed fans do.
     pub fn pulls(&self) -> BTreeMap<String, Pull> {
         let gpu = self.gpu_at();
         let against_side = self.gpu == GpuMount::Vertical;
+        let liquid = !self.radiator().is_empty();
         let mut out: BTreeMap<String, Pull> = BTreeMap::new();
         for fan in self.resolved() {
             let pull = out.entry(fan.header.clone()).or_default();
-            pull.cpu += self.reach(&fan, self.cpu_at(), false);
+            pull.cpu += match (fan.aio, liquid) {
+                (true, _) => RADIATOR_PULL,
+                (false, true) => self.reach(&fan, self.cpu_at(), false) * BESIDE_RADIATOR,
+                (false, false) => self.reach(&fan, self.cpu_at(), false),
+            };
             if let Some(g) = gpu {
                 pull.gpu += self.reach(&fan, g, against_side);
             }
@@ -452,11 +499,12 @@ impl Layout {
     pub fn to_json(&self) -> Value {
         json!({
             "gpu": gpu_name(self.gpu),
+            "gpuFans": self.gpu_fans,
             "frontRight": self.front_right,
             "counts": rows().iter().map(|r| (r.key.to_string(), json!(self.counts.get(r.key).copied().unwrap_or(r.default).min(r.max)))).collect::<serde_json::Map<String, Value>>(),
             "fans": self.fans.iter().map(|(id, list)| (id.clone(), Value::Array(list.iter().map(|p| json!({
                 "face": face_name(p.face), "flow": flow_name(p.flow), "angle": p.angle,
-                "x": p.at.map(|a| a.0), "y": p.at.map(|a| a.1), "slot": p.slot})).collect()))).collect::<serde_json::Map<String, Value>>(),
+                "x": p.at.map(|a| a.0), "y": p.at.map(|a| a.1), "slot": p.slot, "aio": p.aio})).collect()))).collect::<serde_json::Map<String, Value>>(),
         })
     }
 
@@ -468,6 +516,11 @@ impl Layout {
                 Some("none") => GpuMount::None,
                 _ => GpuMount::Horizontal,
             },
+            gpu_fans: v
+                .get("gpuFans")
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=3).contains(n))
+                .map(|n| n as u8),
             front_right: v.get("frontRight").and_then(Value::as_bool).unwrap_or(false),
             counts: BTreeMap::new(),
             fans: BTreeMap::new(),
@@ -500,6 +553,12 @@ impl Layout {
     pub fn shape(&self, cal: &Calibration, headers: &[Header], speeds: &mut [f32], gpu_temp: Option<f32>) {
         let pulls = self.scaled_pulls(headers);
         let mut least: Vec<f32> = headers.iter().map(|h| h.floor as f32).collect();
+        // the fans on the AIO's radiator carry the processor's heat out: they are never slowed under what its cooling asks
+        for (i, h) in headers.iter().enumerate() {
+            if self.fans.get(&h.id).is_some_and(|l| l.iter().any(|p| p.aio)) {
+                least[i] = least[i].max(speeds[i]);
+            }
+        }
         // 1. the card's heat is not in the processor's model: the fans that face it help, in proportion to how squarely they do
         if let Some(t) = gpu_temp {
             let need = ((t - GPU_HELP_FROM) / (GPU_HELP_FULL - GPU_HELP_FROM)).clamp(0.0, 1.0);
@@ -645,6 +704,7 @@ fn placement_from_json(v: &Value) -> Option<Placement> {
         angle,
         at,
         slot,
+        aio: v.get("aio").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -685,6 +745,7 @@ mod tests {
             angle,
             at: None,
             slot: None,
+            aio: false,
         }
     }
 
@@ -703,6 +764,7 @@ mod tests {
             made: String::new(),
             weights: BTreeMap::new(),
             pump_floor: 65,
+            radiator: Vec::new(),
         };
         for id in ["front", "rear", "top", "bottom"] {
             m.fans.insert(id.into(), vec![(25, 500), (100, 2000)]);
@@ -894,6 +956,60 @@ mod tests {
     }
 
     #[test]
+    fn the_fans_of_the_aio_do_most_of_the_cooling_wherever_they_point() {
+        // the front fan points at the processor, the top ones do not face it: without an AIO the front does more
+        let mut top = p(Face::Top, Flow::Exhaust, -40);
+        let front = p(Face::Front, Flow::Intake, 20);
+        let headers = [header("front", 1), header("top", 1)];
+        let mut cal = model();
+        cal.weights.clear();
+        let share = |top: &Placement| {
+            layout(&[("front", vec![front.clone()]), ("top", vec![top.clone()])])
+                .weights_for(&cal, &headers)
+                .unwrap()["top"]
+        };
+        assert!(share(&top) < 0.5, "{}", share(&top));
+        top.aio = true;
+        assert!(share(&top) > 0.8, "{}", share(&top));
+    }
+
+    #[test]
+    fn the_balance_never_slows_the_fans_of_the_aio() {
+        // three fans send air out at the top against one that takes it in: the top gives way, unless the processor's heat leaves through it
+        let speeds = |aio: bool| {
+            let mut top = p(Face::Top, Flow::Exhaust, 0);
+            top.aio = aio;
+            let l = layout(&[("in", vec![p(Face::Front, Flow::Intake, 0)]), ("top", vec![top; 3])]);
+            let mut speeds = [60.0, 60.0];
+            l.shape(&model(), &[header("in", 1), header("top", 3)], &mut speeds, None);
+            speeds[1]
+        };
+        assert!(speeds(false) < 60.0);
+        assert_eq!(speeds(true), 60.0);
+    }
+
+    #[test]
+    fn a_benchmark_that_does_not_go_with_the_aio_the_player_describes_is_told() {
+        let mut top = p(Face::Top, Flow::Exhaust, 0);
+        top.aio = true;
+        let l = layout(&[("top", vec![top.clone(), top]), ("front", vec![p(Face::Front, Flow::Intake, 0)])]);
+        assert_eq!(l.radiator(), BTreeMap::from([("top".to_string(), 2)]));
+        // made before the fans were said to be on the AIO
+        let mut cal = model();
+        assert_eq!(l.radiator_doubt(&cal), Some(Doubt::Changed));
+        cal.radiator = vec!["top".into()];
+        cal.weights = BTreeMap::from([("top".to_string(), 0.8), ("front".to_string(), 0.2)]);
+        assert_eq!(l.radiator_doubt(&cal), None);
+        cal.weights = BTreeMap::from([("top".to_string(), 0.2), ("front".to_string(), 0.8)]);
+        assert_eq!(l.radiator_doubt(&cal), Some(Doubt::Beaten("front".into())));
+        // no AIO, then or now: nothing to say
+        assert_eq!(
+            layout(&[("front", vec![p(Face::Front, Flow::Intake, 0)])]).radiator_doubt(&model()),
+            None
+        );
+    }
+
+    #[test]
     fn a_hot_card_is_not_undone_by_the_balance() {
         // the rear exhaust fan is raised for the card, and the balance does not take that away
         let l = layout(&[
@@ -939,14 +1055,17 @@ mod tests {
         let mut l = layout(&[("a", vec![p(Face::Front, Flow::Intake, -25), p(Face::Top, Flow::Exhaust, 10)])]);
         l.gpu = GpuMount::Vertical;
         l.front_right = true;
+        l.gpu_fans = Some(2);
+        l.fans.get_mut("a").unwrap()[1].aio = true;
         l.counts = BTreeMap::from([("top".to_string(), 2), ("side".to_string(), 1)]);
         assert_eq!(Layout::from_json(&l.to_json()), l);
         let odd = Layout::from_json(&json!({
             "gpu": "sideways",
+            "gpuFans": 9,
             "fans": {"a": [{"face": "front", "flow": "intake", "angle": 900}, {"face": "ceiling", "flow": "intake"}, {"face": "top"}, 7],
                      "b": "no", "c": []}
         }));
-        assert_eq!(odd.gpu, GpuMount::Horizontal);
+        assert_eq!((odd.gpu, odd.gpu_fans), (GpuMount::Horizontal, None));
         assert_eq!(odd.fans.len(), 1);
         assert_eq!(odd.fans["a"], vec![p(Face::Front, Flow::Intake, MAX_ANGLE)]);
         // a header takes a handful of fans at most

@@ -25,7 +25,7 @@ if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-gnu &&
 else
   echo "  lints (windows)                               SKIPPED (needs the windows-gnu target and mingw-w64)"
 fi
-step "the page script parses" bash -c 'command -v node >/dev/null || exit 0; node --check rust/crates/control/web/app.js'
+step "the page scripts parse" bash -c 'command -v node >/dev/null || exit 0; cat rust/crates/control/web/case3d.js rust/crates/control/web/app.js | node --check -'
 step "installer: format, lints, tests" bash -c "cd '$ROOT/installer' && cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked"
 # The setup's Windows code (the native window, the shortcut) checks without mingw: it has no C code of its own
 if rustup target list --installed 2>/dev/null | grep -q x86_64-pc-windows-gnu; then

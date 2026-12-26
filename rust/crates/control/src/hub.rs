@@ -358,6 +358,10 @@ pub struct Settings {
     pub ignored_fans: Vec<String>,
     /// How many fans the player says are on a header (one when nothing is said): the benchmark cannot count them, and they add to the noise.
     pub fan_counts: HashMap<String, u8>,
+    /// Headers the player says a pump is on: most boards cannot tell, and a pump must never be slow.
+    pub pumps: Vec<String>,
+    /// The player lets Nordath Control drive the fans of a motherboard chip it was never tried on.
+    pub drive_untested: bool,
     /// Where the case's fans and the graphics card are: Smart uses it to share the cooling, to help a hot card and to keep the air balanced.
     pub layout: crate::layout::Layout,
     /// The version of the notice (use at your own risk, no warranty) the player has accepted; 0 when none.
@@ -387,7 +391,8 @@ impl Settings {
                    "lights": s.lights.iter().map(|(id, l)| (id.clone(), light_to_json(l))).collect::<serde_json::Map<String, Value>>(),
                    "profile": s.profile}))).collect::<serde_json::Map<String, Value>>(),
                "follow": self.follow.as_ref().map(Follow::to_json), "followOn": self.follow_on, "zoneFollow": self.zone_follow, "dangerRedOff": self.danger_red_off,
-               "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "layout": self.layout.to_json(), "terms": self.terms})
+               "ignoredFans": self.ignored_fans, "fanCounts": self.fan_counts, "pumps": self.pumps, "driveUntested": self.drive_untested,
+               "layout": self.layout.to_json(), "terms": self.terms})
     }
 
     /// Reads what `to_json` wrote; whatever does not make sense is left out, so an edited or old file never stops the program.
@@ -480,13 +485,13 @@ impl Settings {
                 out.scenes.insert(name.clone(), scene);
             }
         }
-        out.ignored_fans = v
-            .get("ignoredFans")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect();
+        let names = |key: &str| -> Vec<String> {
+            let list = v.get(key).and_then(Value::as_array).into_iter().flatten();
+            list.filter_map(|x| x.as_str().map(str::to_string)).collect()
+        };
+        out.ignored_fans = names("ignoredFans");
+        out.pumps = names("pumps");
+        out.drive_untested = v.get("driveUntested").and_then(Value::as_bool).unwrap_or(false);
         out.follow = v.get("follow").and_then(Follow::from_json);
         out.follow_on = out.follow.is_some() && v.get("followOn").and_then(Value::as_bool).unwrap_or(false);
         out.danger_red_off = v.get("dangerRedOff").and_then(Value::as_bool).unwrap_or(false);
@@ -535,6 +540,8 @@ pub struct Snapshot {
     /// What went wrong the last time a fan or a light was driven.
     pub error: Option<String>,
     pub smart: SmartInfo,
+    /// The motherboard's chips and the graphics card's number of fans (see `Hardware::machine`).
+    pub machine: crate::hardware::Machine,
     /// What is known of the parts besides the readings (Task Manager's lists).
     pub facts: Vec<crate::hardware::Fact>,
     /// Fans that do not turn as they should.
@@ -562,6 +569,8 @@ pub struct SmartInfo {
     /// What the benchmark found of each fan header (its share of the cooling) and the lowest speed it lets the pump run at.
     pub weights: Vec<(String, f32)>,
     pub pump_floor: Option<u8>,
+    /// What the benchmark and what the player said of the AIO's fans disagree on.
+    pub doubt: Option<crate::layout::Doubt>,
 }
 
 /// The benchmark as the page shows it while it runs.
@@ -824,9 +833,25 @@ fn apply_profile_to(s: &mut Shared, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The lowest speed of a header the player says a pump is on.
+const PUMP_FLOOR: u8 = 60;
+
 /// One round: read the hardware, then make it match the choices. The hub's thread calls this over and over; the tests call it once.
 fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
-    let (sensors, fans, lights, notes, driver) = (hw.sensors(), hw.fans(), hw.lights(), hw.notes(), hw.driver());
+    let (allowed, pumps) = {
+        let s = shared.lock().unwrap();
+        (s.settings.drive_untested, s.settings.pumps.clone())
+    };
+    hw.allow_untested(allowed);
+    let (sensors, mut fans, lights, notes, driver) = (hw.sensors(), hw.fans(), hw.lights(), hw.notes(), hw.driver());
+    let machine = hw.machine();
+    for fan in fans.iter_mut().filter(|f| f.zone != Zone::Gpu && pumps.contains(&f.id)) {
+        fan.pump = true;
+        fan.zone = Zone::Cooler;
+        fan.floor = fan.floor.max(PUMP_FLOOR);
+    }
+    // a fan that can no longer be driven was given back: it is asked again from the start if it comes back
+    applied.fans.retain(|id, _| fans.iter().any(|f| f.id == *id && f.controllable));
     let screens = shared
         .lock()
         .unwrap()
@@ -1021,7 +1046,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
                 // the benchmark sets the speeds of the case and cooler fans, the pump steady
                 let speed = match (&order.only, fan.pump) {
                     (_, true) => order.pump,
-                    (Some(only), false) if *only != fan.id => smart::OTHERS_LOW,
+                    (Some(only), false) if !only.contains(&fan.id) => smart::OTHERS_LOW,
                     _ => order.fans,
                 };
                 Some(speed.clamp(fan.floor, 100))
@@ -1160,6 +1185,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
                 .map(|c| c.weights.iter().map(|(id, w)| (id.clone(), *w)).collect())
                 .unwrap_or_default(),
             pump_floor: s.settings.calibration.as_ref().map(|c| c.pump_floor),
+            doubt: s.settings.calibration.as_ref().and_then(|c| s.settings.layout.radiator_doubt(c)),
         };
         s.snapshot.sensors = sensors;
         s.snapshot.fans = fans;
@@ -1167,6 +1193,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
         s.snapshot.notes = notes;
         s.snapshot.facts = facts;
         s.snapshot.driver = driver;
+        s.snapshot.machine = machine;
         s.snapshot.loaded = true;
         (fan_jobs, light_jobs, new_alerts, tooltip)
     };
@@ -1544,7 +1571,7 @@ impl Hub {
         if let Some(why) = smart_blocked(&s.snapshot.sensors, &s.snapshot.fans) {
             return Err(why);
         }
-        s.smart.run = Some(Run::new(today()));
+        s.smart.run = Some(Run::with_radiator(today(), s.settings.layout.radiator()));
         s.smart.error = None;
         s.smart.controller = None;
         drop(s);
@@ -1620,6 +1647,40 @@ impl Hub {
         drop(s);
         self.changed();
         Ok(())
+    }
+
+    pub fn is_marked_pump(&self, id: &str) -> bool {
+        self.shared.lock().unwrap().settings.pumps.iter().any(|p| p == id)
+    }
+
+    /// Says that a pump is on a header (or no longer is). It then keeps a pump's lowest speed, and has no place among the case's fans.
+    pub fn mark_pump(&self, id: &str, pump: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if pump == s.settings.pumps.iter().any(|p| p == id) {
+            return;
+        }
+        if pump {
+            s.settings.pumps.push(id.to_string());
+            s.settings.layout.fans.remove(id);
+            s.settings.fan_counts.remove(id);
+        } else {
+            s.settings.pumps.retain(|p| p != id);
+        }
+        drop(s);
+        self.changed();
+    }
+
+    pub fn drives_untested(&self) -> bool {
+        self.shared.lock().unwrap().settings.drive_untested
+    }
+
+    pub fn drive_untested(&self, allow: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if s.settings.drive_untested != allow {
+            s.settings.drive_untested = allow;
+            drop(s);
+            self.changed();
+        }
     }
 
     pub fn layout(&self) -> crate::layout::Layout {
@@ -2283,6 +2344,7 @@ mod tests {
                 made: "2026-12-19".into(),
                 weights: Default::default(),
                 pump_floor: smart::PUMP_MIN,
+                radiator: Vec::new(),
             });
         }
     }
@@ -2362,6 +2424,102 @@ mod tests {
         fn restore(&self) {}
     }
 
+    /// The same machine with a motherboard chip that was never tried: driven only when it is allowed.
+    struct UntestedRig(Rig, std::sync::atomic::AtomicBool);
+
+    impl Hardware for UntestedRig {
+        fn sensors(&self) -> Vec<Sensor> {
+            self.0.sensors()
+        }
+        fn fans(&self) -> Vec<Fan> {
+            let mut fans = self.0.fans();
+            let allowed = self.1.load(std::sync::atomic::Ordering::SeqCst);
+            fans.iter_mut().for_each(|f| f.controllable &= allowed);
+            fans
+        }
+        fn set_fan(&self, id: &str, percent: Option<u8>) -> Result<(), String> {
+            self.0.set_fan(id, percent)
+        }
+        fn allow_untested(&self, allow: bool) {
+            if self.1.swap(allow, std::sync::atomic::Ordering::SeqCst) && !allow {
+                self.0.restore();
+            }
+        }
+        fn lights(&self) -> Vec<LightZone> {
+            Vec::new()
+        }
+        fn set_light(&self, _id: &str, _light: Light) -> Result<(), String> {
+            Ok(())
+        }
+        fn restore(&self) {}
+    }
+
+    #[test]
+    fn a_chip_never_tried_is_driven_only_when_the_player_allows_it() {
+        let rig = UntestedRig(Rig::new(38.0, 20.0), Default::default());
+        let shared = Mutex::new(Shared::default());
+        shared.lock().unwrap().settings.fans.insert(
+            "case".into(),
+            FanSetting {
+                mode: Mode::Fixed,
+                fixed: 70,
+                ..FanSetting::default()
+            },
+        );
+        let mut applied = Applied::default();
+        let asked = |rig: &UntestedRig| rig.0.asked.lock().unwrap().remove("case").flatten();
+        step(&rig, &shared, &mut applied);
+        assert_eq!(asked(&rig), None);
+        shared.lock().unwrap().settings.drive_untested = true;
+        step(&rig, &shared, &mut applied);
+        assert_eq!(asked(&rig), Some(70));
+        shared.lock().unwrap().settings.drive_untested = false;
+        step(&rig, &shared, &mut applied);
+        assert_eq!(asked(&rig), None);
+        // allowed again: asked again, though the choice never changed
+        shared.lock().unwrap().settings.drive_untested = true;
+        step(&rig, &shared, &mut applied);
+        assert_eq!(asked(&rig), Some(70));
+    }
+
+    #[test]
+    fn a_header_marked_as_a_pump_is_never_slow() {
+        let rig = Rig::new(38.0, 20.0);
+        let shared = Mutex::new(Shared::default());
+        {
+            let mut s = shared.lock().unwrap();
+            s.settings.pumps.push("case".into());
+            s.settings.pumps.push("card".into());
+            s.settings.fans.insert(
+                "case".into(),
+                FanSetting {
+                    mode: Mode::Fixed,
+                    fixed: 25,
+                    ..FanSetting::default()
+                },
+            );
+        }
+        step(&rig, &shared, &mut Applied::default());
+        assert_eq!(rig.asked.lock().unwrap()["case"], Some(PUMP_FLOOR));
+        let s = shared.lock().unwrap();
+        let of = |id: &str| s.snapshot.fans.iter().find(|f| f.id == id).unwrap();
+        assert!(of("case").pump && of("case").zone == Zone::Cooler);
+        // a graphics card's fans are not a pump, whatever the file says
+        assert!(!of("card").pump);
+    }
+
+    #[test]
+    fn the_pumps_and_the_permission_are_kept_in_the_file() {
+        let s = Settings {
+            pumps: vec!["board-fan3".into()],
+            drive_untested: true,
+            ..Settings::default()
+        };
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        let odd = Settings::from_json(&json!({"pumps": "all", "driveUntested": "yes"}));
+        assert!(odd.pumps.is_empty() && !odd.drive_untested);
+    }
+
     #[test]
     fn the_benchmark_will_not_start_without_the_readings_it_needs() {
         let blind = BlindRig(Rig::new(40.0, 20.0));
@@ -2380,6 +2538,7 @@ mod tests {
                 made: "2026-12-19".into(),
                 weights: Default::default(),
                 pump_floor: smart::PUMP_MIN,
+                radiator: Vec::new(),
             }),
             ..Settings::default()
         };
@@ -2398,6 +2557,7 @@ mod tests {
             made: made.into(),
             weights: Default::default(),
             pump_floor: smart::PUMP_MIN,
+            radiator: Vec::new(),
         };
         let mut s = Settings::default();
         for i in 0..(KEEP_RUNS + 3) {
@@ -2547,6 +2707,7 @@ mod tests {
                 made: String::new(),
                 weights: Default::default(),
                 pump_floor: smart::PUMP_MIN,
+                radiator: Vec::new(),
             };
             cal.fans.insert("case".into(), vec![(25, 400), (100, 1900)]);
             s.settings.calibration = Some(cal);
@@ -2829,6 +2990,7 @@ mod tests {
                 made: "today".into(),
                 weights: Default::default(),
                 pump_floor: smart::PUMP_MIN,
+                radiator: Vec::new(),
             };
             finish_benchmark(&mut s, Err("no".into()));
             assert!(s.settings.calibration.is_none() && s.settings.profile.as_deref() != Some("smart"));
@@ -2895,6 +3057,7 @@ mod tests {
             made: "today".into(),
             weights: Default::default(),
             pump_floor: smart::PUMP_MIN,
+            radiator: Vec::new(),
         };
         finish_benchmark(&mut hub.shared.lock().unwrap(), Ok(cal));
         assert_eq!(hub.shared.lock().unwrap().settings.profile.as_deref(), Some("smart"));

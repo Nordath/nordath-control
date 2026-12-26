@@ -42,6 +42,10 @@ const ICONS = {
   "power": "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\" />",
   "locate": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"22\" x2=\"18\" y1=\"12\" y2=\"12\" /><line x1=\"6\" x2=\"2\" y1=\"12\" y2=\"12\" /><line x1=\"12\" x2=\"12\" y1=\"6\" y2=\"2\" /><line x1=\"12\" x2=\"12\" y1=\"22\" y2=\"18\" />",
   "northstar": "<path d=\"M12 2l1.7 7.3L20 12l-6.3 2.7L12 22l-1.7-7.3L4 12l6.3-2.7z\" />",
+  "menu": "<path d=\"M4 5h16\" /><path d=\"M4 12h16\" /><path d=\"M4 19h16\" />",
+  "close": "<path d=\"M18 6 6 18\" /><path d=\"m6 6 12 12\" />",
+  "down": "<path d=\"m6 9 6 6 6-6\" />",
+  "right": "<path d=\"m9 18 6-6-6-6\" />",
   "arrow": "<path d=\"M5 12h14\" /><path d=\"m12 5 7 7-7 7\" />",
   "ignore": "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.8 10.8 0 0 1-1.444 2.49\" /><path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\" /><path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\" /><path d=\"m2 2 20 20\" />",
   "watch": "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\" /><circle cx=\"12\" cy=\"12\" r=\"3\" />",
@@ -135,23 +139,26 @@ function buildSide() {
   for (const p of PAGES) {
     if (p.group) side.append(h('div', { class: 'group' }, p.group));
     side.append(
-      h('button', { class: 'item' + (p.id === page ? ' on' : ''), 'data-page': p.id, onclick: () => go(p.id) }, icon(p.id), p.label)
+      h('button', { class: 'item' + (p.id === page ? ' on' : ''), 'aria-current': p.id === page && 'page', 'data-page': p.id, onclick: () => go(p.id) }, icon(p.id), p.label)
     );
   }
-  side.append(
-    h('div', { class: 'spacer' }),
-    h(
-      'div',
-      { class: 'foot' },
-      h('div', { class: 'ver', id: 'ver' }, 'Nordath Control')
-    )
-  );
+}
+
+// on a narrow window the side column is a drawer
+function openMenu(open) {
+  $('#app').classList.toggle('open', open);
+  $('#menu').setAttribute('aria-expanded', String(open));
+  if (open) $('#side .item.on').focus();
 }
 
 function go(id) {
   page = id;
   location.hash = id;
-  for (const b of document.querySelectorAll('#side .item')) b.classList.toggle('on', b.dataset.page === id);
+  for (const b of document.querySelectorAll('#side .item')) {
+    b.classList.toggle('on', b.dataset.page === id);
+    if (b.dataset.page === id) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
+  openMenu(false);
   render();
   $('main').scrollTop = 0;
 }
@@ -303,7 +310,7 @@ function section(title, rows) {
     head.setAttribute('aria-expanded', String(!now));
     if (now) folded.add(title); else folded.delete(title);
     localStorage.setItem('nordath-folded', JSON.stringify([...folded]));
-  } }, h('span', { class: 'chev' }), title);
+  } }, title, icon('down'));
   sec.append(h('h2', null, head), body);
   return sec;
 }
@@ -312,7 +319,7 @@ function section(title, rows) {
 function fanActions(f) {
   const can = f.controllable;
   const why = 'This fan can be read but not driven.';
-  const box = h('div', { class: 'actions' }, h('button', { class: 'btn small', disabled: !can, title: can ? '' : why, onclick: () => openFan(f.id) }, icon('tune'), 'Settings'));
+  const box = h('div', { class: 'actions' }, h('button', { class: 'btn small', disabled: !can && !(state.board.untested && f.zone !== 'gpu'), title: can ? '' : why, onclick: () => openFan(f.id) }, icon('tune'), 'Settings'));
   if (f.zone !== 'cooler' && !f.pump) {
     const b = h('button', { class: 'btn small', disabled: !can, title: can ? 'Runs this fan at full speed for a few seconds' : why, onclick: async () => {
       b.disabled = true;
@@ -421,7 +428,7 @@ function smartCard() {
   if (S.running) {
     actions.append(h('button', { class: 'btn', onclick: () => { benchHidden = false; renderOverlay(); } }, 'Show the details'), h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'cancel' }) }, 'Stop the benchmark'));
   } else {
-    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { const go = () => { if (confirm(`The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile. Start it?`)) api('/api/smart', { action: 'start' }); }; const n = unplacedFans(); if (!n) return go(); local = { title: 'Some fans are not placed', text: `${n} of your fans ${n === 1 ? 'is' : 'are'} not placed in the case layout yet. Smart uses where the fans are to share the cooling between them, so placing every fan (Fans page, Case layout) gives better accuracy, better temperatures and less noise. You can place them first or start the benchmark anyway.`, buttons: [{ label: 'Start anyway', run: go }, { label: 'Place them first', run: () => { document.querySelector('.layout')?.scrollIntoView({ behavior: 'smooth' }); } }] }; renderOverlay(); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
+    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { const go = () => { local = { title: 'Run the benchmark?', text: `The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile.`, buttons: [{ label: 'Cancel' }, { label: 'Start', primary: true, run: () => api('/api/smart', { action: 'start' }) }] }; renderOverlay(); }; const n = unplacedFans(); if (!n) return go(); local = { title: 'Some fans are not placed', text: `${n} of your fans ${n === 1 ? 'is' : 'are'} not placed in the case layout yet. Smart uses where the fans are to share the cooling between them, so placing every fan (Fans page, Case layout) gives better accuracy, better temperatures and less noise. You can place them first or start the benchmark anyway.`, buttons: [{ label: 'Start anyway', run: go }, { label: 'Place them first', run: () => { document.querySelector('.layout')?.scrollIntoView({ behavior: 'smooth' }); } }] }; renderOverlay(); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
     actions.append(run);
     if (S.made) actions.append(h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'forget' }) }, 'Forget it'));
   }
@@ -438,7 +445,8 @@ function smartCard() {
     else {
       lines.push(`Benchmark made on ${s.made}. The fans on Smart follow the processor's power, not its temperature, so a short burst of work does not make them howl, and they slow down only after the processor has been calm for a while.`);
       const named = (id) => (state.fans.find((f) => f.id === id) || { name: id }).name;
-      if (s.weights.length) lines.push('The benchmark tried each fan header on its own. Share of the cooling: ' + s.weights.map((w) => `${named(w.id)} ${Math.round(w.share * 100)}%`).join(', ') + ". Smart keeps the headers that do little slower; say how many fans are on each in its settings, since that adds to the noise and cannot be read.");
+      if (s.weights.length) lines.push('The benchmark tried each fan header on its own. Share of the cooling: ' + s.weights.map((w) => `${named(w.id)}${s.aio.includes(w.id) ? ' (AIO)' : ''} ${Math.round(w.share * 100)}%`).join(', ') + ". Smart keeps the headers that do little slower; say how many fans are on each in its settings, since that adds to the noise and cannot be read.");
+      if (s.aioNote) lines.push(s.aioNote);
       if (s.pumpFloor != null) lines.push(`The pump is asked ${s.pumpFloor}% at the least` + (s.pumpFloor < 65 ? ': a slower pump cost next to nothing in the benchmark.' : '.'));
       if (s.percent != null) lines.push(`Asking ${s.percent}% of the case and cooler fans now` + (Math.abs(s.trim) >= 0.5 ? ` (the model is correcting itself by ${s.trim.toFixed(1)}°C).` : '.'));
       if (state.fans.some((f) => f.zone === 'gpu' && f.setting.mode === 'smart')) lines.push(s.gpuPercent != null ? `The graphics card's fans: ${s.gpuPercent}%.` : "The graphics card's fans are left to the card while it is cool.");
@@ -464,7 +472,7 @@ function benchHistory() {
   chart.append(svg('text', { x: 4, y: T + 10, class: 'ax' }, document.createTextNode(hi.toFixed(2))), svg('text', { x: 4, y: H - B, class: 'ax' }, document.createTextNode(lo.toFixed(2))));
   runs.forEach((r, i) => {
     const last = i === runs.length - 1;
-    chart.append(svg('polyline', { fill: 'none', stroke: last ? '#9db6ff' : '#a1a7b3', 'stroke-width': last ? 2.5 : 1.5, 'stroke-opacity': last ? 1 : 0.35 + 0.4 * (i / runs.length), points: r.resistance.map(([p, v]) => `${x(p)},${y(v)}`).join(' ') }));
+    chart.append(svg('polyline', { fill: 'none', stroke: last ? '#5b7cff' : '#a1a7b3', 'stroke-width': last ? 2.5 : 1.5, 'stroke-opacity': last ? 1 : 0.35 + 0.4 * (i / runs.length), points: r.resistance.map(([p, v]) => `${x(p)},${y(v)}`).join(' ') }));
   });
   const at = (r, p) => { const pts = r.resistance; if (p <= pts[0][0]) return pts[0][1]; for (let i = 1; i < pts.length; i++) if (p <= pts[i][0]) return pts[i - 1][1] + ((pts[i][1] - pts[i - 1][1]) * (p - pts[i - 1][0])) / (pts[i][0] - pts[i - 1][0]); return pts[pts.length - 1][1]; };
   let note = 'This is the first benchmark kept. After a change (a new case layout, cleaning the dust, a new fan), run it again to see what it did.';
@@ -584,240 +592,14 @@ function dashboard(root) {
 }
 
 // ---------- the fans: the profiles, Smart cooling and every fan
-// ---------- where the fans are in the case: a 3D view the fans are dropped into
+// ---------- where the fans are in the case: a 3D view the fans are dropped into, drawn by case3d.js
 // The case turns with the mouse; each fan of each header is a chip below the view, to drag onto one of the case's places. The places, the tilt of the
 // fans that are angled and where the processor and the card sit come from the program (`/api/state`, `layout.case`).
-const view = { yaw: -0.7, pitch: 0.42 }; // kept between the page's redraws
-const TINTS = ['#9db6ff', '#f5f6f8', '#83cc9b', '#e7a93c', '#5b7cff', '#f0604c', '#a1a7b3', '#c08adf'];
+const view = { yaw: null, pitch: 0.3 }; // kept between the page's redraws
+const TINTS = ['#5b7cff', '#f5f6f8', '#83cc9b', '#e7a93c', '#9db6ff', '#f0604c', '#a1a7b3', '#c08adf'];
 const MOUNTS = [['horizontal', 'Flat on the board'], ['vertical', 'Upright, on a riser'], ['none', 'No graphics card']];
 const FAN_R = 0.5; // a 120 mm fan, in the case's units
 let layoutSelected = null; // the place of the fan whose choices are shown
-
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-const unit3 = (a) => { const l = Math.hypot(...a) || 1; return a.map((v) => v / l); };
-
-// draws the case in WebGL, from where the mouse has turned it; `ui` is { drag, hover }, and `placed` maps a place to the fan in it. Everything solid goes
-// through the depth buffer, so parts never show through one another; glass and the board are drawn after it, back to front.
-function layoutView(canvas, overlay, cs, lay, headers, placed, ui) {
-  const gl = canvas.getContext('webgl', { antialias: true, alpha: false });
-  const octx = overlay.getContext('2d');
-  canvas.hits = [];
-  if (!gl) return { render() { octx.fillStyle = '#a1a7b3'; octx.font = '14px "Geist", sans-serif'; octx.fillText('This window cannot draw in 3D (WebGL is off).', 20, 30); }, nearest: () => undefined };
-  const [D, H, W] = cs.dims;
-  const fx = lay.frontRight ? -1 : 1; // the front on the right of the view: the picture is mirrored
-  // the view looks along +z with +x going left, so x is negated to keep the front on the left by default
-  const world = (x, y, z) => [-(x - 0.5) * D * fx, (y - 0.5) * H, (z - 0.5) * W];
-  const dirw = (d) => [-d[0] * fx, d[1], d[2]];
-  const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-  const mul = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
-  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-
-  const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
-  const prog = gl.createProgram();
-  gl.attachShader(prog, sh(gl.VERTEX_SHADER, 'attribute vec3 p;attribute vec3 n;attribute vec4 c;uniform mat4 m;varying vec3 vn;varying vec4 vc;void main(){vn=n;vc=c;gl_Position=m*vec4(p,1.0);}'));
-  gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, 'precision mediump float;varying vec3 vn;varying vec4 vc;uniform vec3 L;uniform float unlit;void main(){float k=unlit>0.5?1.0:0.42+0.58*abs(dot(normalize(vn),L));gl_FragColor=vec4(vc.rgb*k,vc.a);}'));
-  gl.bindAttribLocation(prog, 0, 'p'); gl.bindAttribLocation(prog, 1, 'n'); gl.bindAttribLocation(prog, 2, 'c');
-  gl.linkProgram(prog); gl.useProgram(prog);
-  const uM = gl.getUniformLocation(prog, 'm'), uL = gl.getUniformLocation(prog, 'L'), uU = gl.getUniformLocation(prog, 'unlit');
-  const buf = gl.createBuffer();
-
-  const rgb = (r, g, b, a) => [r / 255, g / 255, b / 255, a == null ? 1 : a];
-  const hexc = (s, a) => rgb(parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16), a);
-  const vtx = (a, p, n, c) => a.push(p[0], p[1], p[2], n[0], n[1], n[2], c[0], c[1], c[2], c[3]);
-  const quad = (a, p0, p1, p2, p3, n, c) => { vtx(a, p0, n, c); vtx(a, p1, n, c); vtx(a, p2, n, c); vtx(a, p0, n, c); vtx(a, p2, n, c); vtx(a, p3, n, c); };
-  // a block along three perpendicular axes, `h` the half sizes
-  const obox = (a, c, ax, h, col) => {
-    for (let i = 0; i < 3; i++) {
-      const j = (i + 1) % 3, k = (i + 2) % 3;
-      for (const s of [-1, 1]) {
-        const n = mul(ax[i], s), ctr = add(c, mul(n, h[i]));
-        const A = mul(ax[j], h[j]), B = mul(ax[k], h[k]);
-        quad(a, sub(sub(ctr, A), B), sub(add(ctr, A), B), add(add(ctr, A), B), add(sub(ctr, A), B), n, col);
-      }
-    }
-  };
-  const AX = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-  const block = (a, c, h, col) => obox(a, c, AX, h, col);
-  const perp = (n) => { const r = Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]; const u = unit3(cross(n, r)); return [u, cross(n, u)]; };
-  const ring = (a, c, u, v, n, r0, r1, col, off, segs) => {
-    const o = add(c, mul(n, off));
-    for (let i = 0; i < segs; i++) {
-      const t0 = (i / segs) * 2 * Math.PI, t1 = ((i + 1) / segs) * 2 * Math.PI;
-      const at = (t, r) => add(o, add(mul(u, Math.cos(t) * r), mul(v, Math.sin(t) * r)));
-      if (r0 <= 0) { vtx(a, o, n, col); vtx(a, at(t0, r1), n, col); vtx(a, at(t1, r1), n, col); } else quad(a, at(t0, r0), at(t1, r0), at(t1, r1), at(t0, r1), n, col);
-    }
-  };
-  const line = (a, p, q, col) => { vtx(a, p, [0, 1, 0], col); vtx(a, q, [0, 1, 0], col); };
-  const circle = (a, c, u, v, r, col) => { for (let i = 0; i < 32; i++) { const t0 = (i / 32) * 2 * Math.PI, t1 = ((i + 1) / 32) * 2 * Math.PI; line(a, add(c, add(mul(u, Math.cos(t0) * r), mul(v, Math.sin(t0) * r))), add(c, add(mul(u, Math.cos(t1) * r), mul(v, Math.sin(t1) * r))), col); } };
-
-  const render = () => {
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth, h = canvas.clientHeight;
-    for (const c of [canvas, overlay]) if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
-    // the camera
-    const dist = Math.max(D, H, W) * 2.6, fov = 0.52;
-    const eye = [dist * Math.cos(view.pitch) * Math.sin(view.yaw), dist * Math.sin(view.pitch), -dist * Math.cos(view.pitch) * Math.cos(view.yaw)];
-    const f = unit3(mul(eye, -1)), r = unit3(cross(f, [0, 1, 0])), up = cross(r, f);
-    const view4 = [r[0], up[0], -f[0], 0, r[1], up[1], -f[1], 0, r[2], up[2], -f[2], 0, -dot(r, eye), -dot(up, eye), dot(f, eye), 1];
-    const t = 1 / Math.tan(fov / 2), asp = w / h, nr = 1, fr = dist * 4;
-    const proj = [t / asp, 0, 0, 0, 0, t, 0, 0, 0, 0, (fr + nr) / (nr - fr), -1, 0, 0, (2 * fr * nr) / (nr - fr), 0];
-    const mvp = new Array(16).fill(0);
-    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) for (let k = 0; k < 4; k++) mvp[j * 4 + i] += proj[k * 4 + i] * view4[j * 4 + k];
-    const toScreen = (p) => {
-      const x = mvp[0] * p[0] + mvp[4] * p[1] + mvp[8] * p[2] + mvp[12], y = mvp[1] * p[0] + mvp[5] * p[1] + mvp[9] * p[2] + mvp[13], wv = mvp[3] * p[0] + mvp[7] * p[1] + mvp[11] * p[2] + mvp[15];
-      return [(x / wv * 0.5 + 0.5) * w, (1 - (y / wv * 0.5 + 0.5)) * h, wv];
-    };
-    const col = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
-    const SOLID = [], GLASS = [], LINES = [], later = [];
-    const hits = [];
-    const tint = (hd) => TINTS[headers.indexOf(hd) % TINTS.length];
-
-    // the floor: a soft shadow
-    later.push({ p: [0, -H / 2 - 0.3, 0], big: 1, draw: (a) => ring(a, [0, -H / 2 - 0.3, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0], 0, Math.max(D, W) * 0.72, rgb(0, 0, 0, 0.45), 0, 40) });
-    // the frame, the feet and the panels
-    const fr3 = 0.03, cs3 = [D / 2, H / 2, W / 2];
-    for (const sy of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [0, sy * cs3[1], sz * cs3[2]], [cs3[0], fr3, fr3], rgb(109, 112, 121));
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * cs3[0], 0, sz * cs3[2]], [fr3, cs3[1], fr3], rgb(109, 112, 121));
-    for (const sx of [-1, 1]) for (const sy of [-1, 1]) block(SOLID, [sx * cs3[0], sy * cs3[1], 0], [fr3, fr3, cs3[2]], rgb(109, 112, 121));
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) block(SOLID, [sx * D * 0.4, -H / 2 - 0.12, sz * W * 0.4], [0.14, 0.12, 0.14], rgb(42, 43, 50));
-    const panel = (name, ctr, ax, hs, n, glass) => {
-      const [u, v] = ax;
-      const A = mul(u, hs[0] * 0.995), B = mul(v, hs[1] * 0.995);
-      later.push({ p: ctr, draw: (a) => quad(a, sub(sub(ctr, A), B), sub(add(ctr, A), B), add(add(ctr, A), B), add(sub(ctr, A), B), n, glass ? rgb(190, 210, 222, 0.085) : rgb(42, 43, 50, 0.3)) });
-      if (!glass && (name === 'front' || name === 'rear')) for (let i = -6; i <= 6; i++) line(LINES, add(sub(ctr, A), mul(B, i / 6)), add(add(ctr, A), mul(B, i / 6)), rgb(255, 255, 255, 0.08));
-    };
-    const gl2 = new Set(cs.glass);
-    const fSide = world(0, 0.5, 0.5)[0] > 0 ? 1 : -1; // the sign on xg of the front
-    panel('front', [fSide * D / 2, 0, 0], [[0, 0, 1], [0, 1, 0]], [W / 2, H / 2], [fSide, 0, 0], gl2.has('front'));
-    panel('rear', [-fSide * D / 2, 0, 0], [[0, 0, 1], [0, 1, 0]], [W / 2, H / 2], [-fSide, 0, 0], gl2.has('rear'));
-    panel('top', [0, H / 2, 0], [[1, 0, 0], [0, 0, 1]], [D / 2, W / 2], [0, 1, 0], gl2.has('top'));
-    panel('bottom', [0, -H / 2, 0], [[1, 0, 0], [0, 0, 1]], [D / 2, W / 2], [0, -1, 0], false);
-    panel('left', [0, 0, -W / 2], [[1, 0, 0], [0, 1, 0]], [D / 2, H / 2], [0, 0, -1], gl2.has('left'));
-    panel('right', [0, 0, W / 2], [[1, 0, 0], [0, 1, 0]], [D / 2, H / 2], [0, 0, 1], gl2.has('right'));
-
-    // the motherboard stands against the right panel; the processor, its cooler and the memory are in front of it, the card in front of those
-    const bz = (0.9 - 0.5) * W, bf = bz - 0.04; // the board's centre and the face the parts sit on
-    later.push({ p: [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], draw: (a) => block(a, [world(0.6, 0.5, 0.5)[0], 0.02 * H, bz], [D * 0.27, H * 0.35, 0.04], rgb(42, 43, 50, 0.62)) });
-    const cp = world(cs.cpu[0], cs.cpu[1], 0.5);
-    block(SOLID, [cp[0], cp[1], bf - 0.2], [0.31, 0.31, 0.16], rgb(161, 167, 179));
-    const cooler = [cp[0], cp[1], bf - 0.4 - 0.07];
-    fanModel(SOLID, cooler, [0, 0, -1], 0.26, '#6d7079');
-    // the memory sits on the front side of the processor
-    for (const dx of [0.8, 1.0, 1.2]) block(SOLID, [cp[0] + fSide * dx, cp[1], bf - 0.1], [0.05, 0.55, 0.1], rgb(22, 23, 28));
-    block(SOLID, [world(0.88, 0.09, 0.5)[0], (0.09 - 0.5) * H, 0], [D * 0.11, H * 0.07, W * 0.28], rgb(27, 28, 34));
-    if (lay.gpu !== 'none') {
-      if (lay.gpu === 'vertical') {
-        const g = [world(cs.gpu.vertical[0], cs.gpu.vertical[1], 0.5)[0], (cs.gpu.vertical[1] - 0.5) * H, -W / 2 + 0.42];
-        block(SOLID, g, [1.05, 0.45, 0.14], rgb(75, 78, 88));
-        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1], g[2] - 0.14], [0, 0, -1], 0.31, '#a1a7b3'));
-      } else {
-        const g = [world(cs.gpu.horizontal[0], cs.gpu.horizontal[1], 0.5)[0], (cs.gpu.horizontal[1] - 0.5) * H, bf - 0.5];
-        block(SOLID, g, [1.05, 0.16, 0.45], rgb(75, 78, 88));
-        [-0.72, 0, 0.72].forEach((o) => fanModel(SOLID, [g[0] + o, g[1] - 0.16, g[2]], [0, -1, 0], 0.31, '#a1a7b3'));
-      }
-    }
-
-    // the places and the fans
-    const R = FAN_R;
-    for (const sl of cs.slots) {
-      const c = world(sl.x, sl.y, sl.z), n = dirw(sl.dir);
-      const here = placed.get(sl.id), target = ui.hover === sl.id;
-      const [u, v] = perp(n);
-      if (here) {
-        const tn = tint(here.header), flow = here.p.flow === 'intake' ? 1 : -1;
-        fanModel(SOLID, c, n, R, tn);
-        // the air, in the way the fan faces or out the other way
-        const a = sub(c, mul(n, flow * 0.15)), b = add(c, mul(n, flow * 1.05));
-        const colr = flow === 1 ? rgb(157, 182, 255) : rgb(195, 198, 206), dir = unit3(sub(b, a));
-        const [pu, pv] = perp(dir);
-        obox(SOLID, mul(add(a, b), 0.5), [pu, pv, dir], [0.03, 0.03, (dist3(a, b) - 0.25) / 2], colr);
-        const tip = b, bs = sub(b, mul(dir, 0.28));
-        for (let i = 0; i < 4; i++) { const t0 = (i / 4) * 2 * Math.PI, t1 = ((i + 1) / 4) * 2 * Math.PI; const p0 = add(bs, add(mul(pu, Math.cos(t0) * 0.1), mul(pv, Math.sin(t0) * 0.1))), p1 = add(bs, add(mul(pu, Math.cos(t1) * 0.1), mul(pv, Math.sin(t1) * 0.1))); vtx(SOLID, tip, dir, colr); vtx(SOLID, p0, dir, colr); vtx(SOLID, p1, dir, colr); }
-        if (layoutSelected === sl.id) circle(LINES, c, u, v, R * 1.35, hexc('#9db6ff'));
-      } else {
-        later.push({ p: c, draw: (a) => ring(a, c, u, v, n, 0, R, target ? rgb(157, 182, 255, 0.4) : rgb(255, 255, 255, 0.07), 0, 28) });
-        circle(LINES, c, u, v, R, target ? hexc('#9db6ff') : rgb(161, 167, 179, 0.7));
-        for (const [i, j] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) { const k = (i === 1 && j === 1) ? [-1, 1] : (i === -1 && j === 1) ? [-1, -1] : (i === -1 && j === -1) ? [1, -1] : [1, 1]; line(LINES, add(c, add(mul(u, i * R * 1.13), mul(v, j * R * 1.13))), add(c, add(mul(u, k[0] * R * 1.13), mul(v, k[1] * R * 1.13))), target ? hexc('#9db6ff') : rgb(161, 167, 179, 0.5)); }
-      }
-      const s = toScreen(c), s2 = toScreen(add(c, mul(u, R)));
-      hits.push({ slot: sl, x: s[0], y: s[1], r: Math.max(Math.hypot(s2[0] - s[0], s2[1] - s[1]), 16) });
-    }
-    canvas.hits = hits;
-    later.sort((a, b) => dist3(b.p, eye) - dist3(a.p, eye)).forEach((l) => l.draw(GLASS));
-
-    // draw
-    gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.clearColor(0.043, 0.043, 0.055, 1); gl.clearDepth(1); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.uniformMatrix4fv(uM, false, new Float32Array(mvp));
-    const lt = unit3(add(add(mul(r, -0.5), mul(up, 0.85)), mul(f, -0.6)));
-    gl.uniform3f(uL, lt[0], lt[1], lt[2]);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    for (const [loc, size, off] of [[0, 3, 0], [1, 3, 12], [2, 4, 24]]) { gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 40, off); }
-    const run = (arr, mode, unlit, blend) => {
-      if (!arr.length) return;
-      gl.uniform1f(uU, unlit ? 1 : 0);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.DYNAMIC_DRAW);
-      if (blend) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); } else { gl.disable(gl.BLEND); gl.depthMask(true); }
-      gl.drawArrays(mode, 0, arr.length / 10);
-    };
-    run(SOLID, gl.TRIANGLES, false, false);
-    run(LINES, gl.LINES, true, true);
-    run(GLASS, gl.TRIANGLES, false, true);
-
-    // the writing on top: which end is which, the parts and the number of each fan
-    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    octx.clearRect(0, 0, w, h);
-    octx.textAlign = 'center';
-    const say = (p, text, color, size) => { const q = toScreen(p); octx.fillStyle = color; octx.font = `600 ${size}px "Geist", sans-serif`; octx.fillText(text, q[0], q[1] + 4); };
-    const ember = col('--ember');
-    say(world(0, 0, 0.5).map((v, i) => (i === 0 ? v + fSide * 0.9 : i === 1 ? -H / 2 - 0.1 : v)), 'FRONT', ember, 13);
-    say(world(1, 0, 0.5).map((v, i) => (i === 0 ? v - fSide * 0.9 : i === 1 ? -H / 2 - 0.1 : v)), 'REAR', ember, 13);
-    say([0, H / 2 + 0.7, 0], 'TOP', ember, 12);
-    say(add(cp, [0, 0.62, -0.5]), 'CPU', col('--muted'), 10);
-  };
-  const nearest = (x, y) => canvas.hits.filter((s) => Math.hypot(s.x - x, s.y - y) < s.r * 1.3).sort((a, b) => Math.hypot(a.x - x, a.y - y) - Math.hypot(b.x - x, b.y - y))[0];
-  return { render, nearest };
-}
-
-const dist3 = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-
-// a fan: a square frame, a ring in the header's colour, nine blades and a hub, lying across `n`
-function fanModel(a, c, n, r, tintHex) {
-  const u = unit3(cross(n, Math.abs(n[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0]));
-  const vv = cross(n, u);
-  const rgbh = (s, k) => [parseInt(s.slice(1, 3), 16) / 255, parseInt(s.slice(3, 5), 16) / 255, parseInt(s.slice(5, 7), 16) / 255, 1].map((x, i) => (i < 3 ? x * k : x));
-  const vtx = (p, nn, cc) => a.push(p[0], p[1], p[2], nn[0], nn[1], nn[2], cc[0], cc[1], cc[2], cc[3]);
-  const quad = (p0, p1, p2, p3, nn, cc) => { vtx(p0, nn, cc); vtx(p1, nn, cc); vtx(p2, nn, cc); vtx(p0, nn, cc); vtx(p2, nn, cc); vtx(p3, nn, cc); };
-  const sc = (p, k) => [p[0] * k, p[1] * k, p[2] * k], ad = (p, q) => [p[0] + q[0], p[1] + q[1], p[2] + q[2]];
-  const at = (o, t, rr) => ad(o, ad(sc(u, Math.cos(t) * rr), sc(vv, Math.sin(t) * rr)));
-  const T = 0.06; // half the thickness
-  // the frame: a square plate with the ring cut out of it, drawn as four bars
-  const fr = r * 1.13, bar = r * 1.13 - r * 0.97;
-  const dark = [0.14, 0.157, 0.149, 1];
-  for (const [i, j] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-    const ctr = ad(c, ad(sc(u, i * (fr - bar / 2)), sc(vv, j * (fr - bar / 2))));
-    const A = i ? sc(u, bar / 2) : sc(u, fr), B = i ? sc(vv, fr) : sc(vv, bar / 2);
-    for (const s of [-1, 1]) { const o = ad(ctr, sc(n, s * T)); quad(ad(o, ad(sc(A, -1), sc(B, -1))), ad(o, ad(A, sc(B, -1))), ad(o, ad(A, B)), ad(o, ad(sc(A, -1), B)), sc(n, s), dark); }
-  }
-  const tintc = rgbh(tintHex, 1);
-  const seg = 28;
-  for (let i = 0; i < seg; i++) { // the ring
-    const t0 = (i / seg) * 2 * Math.PI, t1 = ((i + 1) / seg) * 2 * Math.PI;
-    for (const s of [-1, 1]) { const o = ad(c, sc(n, s * (T + 0.005))); quad(at(o, t0, r * 0.93), at(o, t1, r * 0.93), at(o, t1, r), at(o, t0, r), sc(n, s), tintc); }
-  }
-  for (let b = 0; b < 9; b++) { // the blades
-    const t = (b / 9) * 2 * Math.PI, o = ad(c, sc(n, 0.01));
-    quad(at(o, t, r * 0.26), at(o, t + 0.28, r * 0.26), at(o, t + 0.9, r * 0.92), at(o, t + 0.5, r * 0.94), n, [0.37, 0.39, 0.38, 1]);
-    quad(at(o, t, r * 0.26), at(o, t + 0.28, r * 0.26), at(o, t + 0.9, r * 0.92), at(o, t + 0.5, r * 0.94), sc(n, -1), [0.37, 0.39, 0.38, 1]);
-  }
-  for (const s of [-1, 1]) { // the hub
-    const o = ad(c, sc(n, s * (T + 0.01)));
-    for (let i = 0; i < 16; i++) { const t0 = (i / 16) * 2 * Math.PI, t1 = ((i + 1) / 16) * 2 * Math.PI; vtx(o, sc(n, s), tintc); vtx(at(o, t0, r * 0.3), sc(n, s), tintc); vtx(at(o, t1, r * 0.3), sc(n, s), tintc); }
-  }
-}
-
 
 // the places of a case with the number of fans the player said each side has
 // the fans of the headers that are watched and not put in a place of the case layout yet
@@ -832,7 +614,7 @@ function layoutSection() {
   const S = state;
   const lay = S.layout.settings;
   const cd = S.layout.case;
-  const cs = { ...cd, glass: ['left'], slots: slotsOf(cd, lay) };
+  const cs = { ...cd, glass: ['left'], slots: slotsOf(cd, lay), gpuFans: lay.gpuFans || S.gpuFans || 3 };
   const headers = S.fans.filter((f) => f.controllable && !f.pump && f.zone !== 'gpu');
   if (!headers.length) return null;
   const slotIds = new Set(cs.slots.map((s) => s.id));
@@ -861,17 +643,22 @@ function layoutSection() {
   const waiting = headers.filter((hd) => !hd.ignored).map((hd) => ({ hd, left: Math.max(0, hd.count - (lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length) })).filter((w) => w.left > 0);
 
   const sec = h('section', { class: 'section layout' }, h('h2', null, 'Case layout'),
-    h('p', { class: 'note' }, 'Say how many fans each side of your case has, then drag each fan from below onto the place it is in. Smart uses it to share the cooling between headers, to help a hot graphics card and to keep the air in and out balanced. Turn the case with the mouse.'));
+    h('p', { class: 'note' }, 'Say how many fans each side of your case has, then drag each fan from below onto the place it is in. Smart uses it to share the cooling between headers, to help a hot graphics card and to keep the air in and out balanced. Turn the case with the mouse. If an AIO (a liquid cooler) cools your processor, say which fans are on its radiator.'));
   sec.append(h('div', { class: 'field' },
     h('label', null, 'Front on the'),
     h('select', { 'aria-label': 'Which side of the view the front of the case is on', onchange: (e) => edit((n) => { n.frontRight = e.target.value === 'right'; }) }, [['left', 'left'], ['right', 'right']].map(([v, t]) => h('option', { value: v, selected: (v === 'right') === !!lay.frontRight }, t))),
     h('label', { class: 'second' }, 'Graphics card'),
-    h('select', { 'aria-label': 'Graphics card position', onchange: (e) => edit((n) => { n.gpu = e.target.value; }) }, MOUNTS.map(([v, t]) => h('option', { value: v, selected: v === lay.gpu }, t)))));
+    h('select', { 'aria-label': 'Graphics card position', onchange: (e) => edit((n) => { n.gpu = e.target.value; }) }, MOUNTS.map(([v, t]) => h('option', { value: v, selected: v === lay.gpu }, t))),
+    ...(lay.gpu === 'none' ? [] : [h('label', { class: 'second' }, 'Fans on it'),
+      h('select', { 'aria-label': 'Number of fans on the graphics card', onchange: (e) => edit((n) => { n.gpuFans = +e.target.value; }) }, [1, 2, 3].map((n) => h('option', { value: n, selected: n === cs.gpuFans }, String(n))))])));
   sec.append(h('div', { class: 'field' }, h('label', null, 'Fans on the'),
     ...cd.rows.flatMap((r) => [h('label', { class: 'second' }, r.label),
       h('select', { 'aria-label': r.label + ': number of fans', onchange: (e) => edit((n) => { n.counts = { ...(n.counts || {}), [r.key]: +e.target.value }; }) },
         Array.from({ length: r.max + 1 }, (_, i) => h('option', { value: i, selected: i === countOf(r, lay) }, String(i))))])));
 
+  // the fans on the AIO's radiator: one placed fan (its place), or every placed fan of a header
+  const onAio = (id, on, slot) => edit((n) => { for (const p of n.fans[id] || []) if (!slot || p.slot === slot) p.aio = on; });
+  const aioSwitch = (on, label, off, run) => h('button', { class: 'switch' + (on === true ? ' on' : ''), role: 'switch', 'aria-checked': on === true, 'aria-label': label, title: off || label, disabled: !!off, onclick: () => run(on !== true) });
   const ui = { drag: null, hover: null };
   const fxs = lay.frontRight ? -1 : 1;
   const canvas = h('canvas', { class: 'caseview', role: 'img', 'aria-label': 'The case in 3D, with the places for its fans. Drag a fan onto a place.' });
@@ -880,13 +667,15 @@ function layoutSection() {
   const chosen = layoutSelected && placed.get(layoutSelected);
   const popup = chosen ? h('div', { class: 'fanpop' },
     h('div', { class: 'fphead' }, h('span', { class: 'dotn', style: { background: TINTS[headers.indexOf(chosen.header) % TINTS.length] } }, String(headers.indexOf(chosen.header) + 1)), fanLabel(chosen.header),
-      h('button', { class: 'fpx', title: 'Close', 'aria-label': 'Close', onclick: () => { layoutSelected = null; render(true); } }, '×')),
+      h('button', { class: 'x', title: 'Close', 'aria-label': 'Close', onclick: () => { layoutSelected = null; render(true); } }, icon('close'))),
     h('div', { class: 'fpflow' }, chosen.p.flow === 'intake' ? 'Takes air in' : 'Sends air out'),
+    h('div', { class: 'fpaio' }, h('span', null, "On the AIO's radiator"), aioSwitch(!!chosen.p.aio, "This fan is on the AIO's radiator", '', (on) => onAio(chosen.header.id, on, layoutSelected))),
     h('div', { class: 'fpbtns' },
       h('button', { class: 'btn small', onclick: () => edit((n) => { const p = n.fans[chosen.header.id].find((q) => q.slot === layoutSelected); p.flow = p.flow === 'intake' ? 'exhaust' : 'intake'; }) }, 'Turn around'),
       h('button', { class: 'btn small', onclick: () => { const id = layoutSelected; layoutSelected = null; edit((n) => { n.fans[chosen.header.id] = n.fans[chosen.header.id].filter((p) => p.slot !== id); if (!n.fans[chosen.header.id].length) delete n.fans[chosen.header.id]; }); } }, 'Take it out'))) : null;
   // where to look from: one click turns the case to the side, the front, the top...
-  const looks = [['Default', -0.7, 0.42], ['Window side', 0, 0.05], ['Other side', Math.PI, 0.05], ['Front', -fxs * Math.PI / 2, 0.05], ['Rear', fxs * Math.PI / 2, 0.05], ['Top', 0, 1.35]];
+  const looks = [['Default', fxs * 0.62, 0.3], ['Window side', 0, 0.05], ['Other side', Math.PI, 0.05], ['Front', fxs * Math.PI / 2, 0.05], ['Rear', -fxs * Math.PI / 2, 0.05], ['Top', 0, 1.35]];
+  if (view.yaw === null) view.yaw = looks[0][1];
   const lookbar = h('div', { class: 'lookbar' }, looks.map(([name, yaw, pitch]) => h('button', { class: 'btn small', onclick: () => { view.yaw = yaw; view.pitch = pitch; scene.render(); } }, name)));
   const stage = h('div', { class: 'stage' }, canvas, overlay, lookbar, popup);
   const scene = layoutView(canvas, overlay, cs, lay, headers, placed, ui);
@@ -953,12 +742,17 @@ function layoutSection() {
   else tray.append(h('span', { class: 'allset' }, 'Every fan is placed. Drag one back here to take it out.'));
   sec.append(h('div', { class: 'traywrap' }, h('div', { class: 'plabel' }, 'Fans to place'), tray));
   // every fan header, as on the list above: its name and number of fans, the ones that read 0 RPM dimmed, with the way back to watching them
+  const aioCell = (hd) => {
+    const mine = (lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)), n = mine.filter((p) => p.aio).length;
+    return h('span', { class: 'kaio' }, n && n < mine.length ? `${n} on the AIO` : 'On the AIO', aioSwitch(n > 0 && n === mine.length, `${fanName(hd)}: every fan is on the AIO's radiator`, mine.length ? '' : 'Place this fan in the case first', (on) => onAio(hd.id, on)));
+  };
   sec.append(h('div', { class: 'key' }, headers.map((hd, i) => h('div', { class: 'keyrow' + (hd.ignored ? ' off' : '') },
     h('span', { class: 'dotn', style: { background: TINTS[i % TINTS.length] } }, String(i + 1)),
     h('span', { class: 'kname' }, fanLabel(hd)),
     h('span', { class: 'kplaced' }, `${(lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length} of ${hd.count} placed`),
+    aioCell(hd),
     h('span', { class: 'krpm' }, hd.rpm == null ? '' : `${hd.rpm} RPM`)))));
-  sec.append(h('p', { class: 'hint2' }, 'A blue arrow takes air in, a grey one sends it out; click a placed fan to turn it round or take it out (to move one, take it out first). A header has as many fans as you say in its Settings (X2, X3...). Fans that stay unplaced count like the ones that are.'));
+  sec.append(h('p', { class: 'hint2' }, 'A blue arrow takes air in, a grey one sends it out; click a placed fan to turn it round, put it on the AIO or take it out (to move one, take it out first). The fans on the AIO carry the heat of the processor out: the benchmark tests them together, and Smart counts on them first. A header has as many fans as you say in its Settings (X2, X3...). Fans that stay unplaced count like the ones that are.'));
   requestAnimationFrame(() => requestAnimationFrame(() => scene.render()));
   window.addEventListener('resize', redraw, { once: true });
   return sec;
@@ -968,11 +762,10 @@ function fansPage(root) {
   const L = livePage(root);
   const S = state;
   const fanItem = (f) => ({ ref: reading(h('span', { class: 'fanlabel' }, fanDot(f), fanLabel(f)), fanFmt(f), fanActions(f)), fan: f.id });
-  const board = S.fans.filter((f) => f.zone !== 'cooler').map(fanItem);
-  const cooling = S.fans.filter((f) => f.zone === 'cooler').map(fanItem);
-  L.live.push(...board, ...cooling);
+  const zones = [['Case and processor', 'case'], ['Cooling', 'cooler'], ['Graphics card', 'gpu']].map(([title, zone]) => [title, S.fans.filter((f) => f.zone === zone).map(fanItem)]);
+  for (const [, items] of zones) L.live.push(...items);
   const pbar = profileBar();
-  root.append(...[driverCard(), pbar && pbar.el, board.length ? section('Fan', board.map((i) => i.ref)) : null, cooling.length ? section('Cooling', cooling.map((i) => i.ref)) : null, !S.fans.length ? emptyCard('No fan', 'No fan Nordath Control can read was found.') : null, layoutSection()].filter(Boolean));
+  root.append(...[driverCard(), pbar && pbar.el, boardCard(), ...zones.map(([title, items]) => (items.length ? section(title, items.map((i) => i.ref)) : null)), !S.fans.length && !S.board.note ? emptyCard('No fan', 'No fan Nordath Control can read was found.') : null, layoutSection()].filter(Boolean));
   return () => {
     if (pbar) pbar.update();
     patchLive(L.live);
@@ -1013,7 +806,7 @@ function graphicsPage(root) {
     L.rows('Temperature, load and power', [mine('temp'), mine('load'), mine('power'), mine('memory-temp')].filter(Boolean), (s) => ({ temp: 'Temperature', load: 'Utilization', power: 'Power', 'memory-temp': 'Memory temperature' })[s.id.replace(/^gpu\d+-/, '')]),
     L.rows('Clocks', [mine('clock'), mine('memory-clock')].filter(Boolean), (s) => (s.id.endsWith('memory-clock') ? 'Memory clock' : 'Graphics clock')),
     group ? L.facts('Graphics card', group) : null,
-    !card ? emptyCard('No graphics card', 'No NVIDIA card was found through its driver.') : null,
+    !card ? emptyCard('No graphics card', 'No NVIDIA or AMD card was found through its driver.') : null,
   ].filter(Boolean));
   return () => patchLive(L.live);
 }
@@ -1093,6 +886,21 @@ function driverCard() {
       ? h('div', { class: 'field' }, h('button', { class: 'btn primary', onclick: () => api('/api/driver/install') }, 'Install the driver'))
       : null
   );
+}
+
+// the motherboard's chip: why its fans are not there, or the question to answer before a chip that was never tried is driven
+function boardCard() {
+  const b = state.board;
+  if (b.note) return h('div', { class: 'card' }, h('div', { class: 'name' }, 'Motherboard fans'), h('p', null, b.note));
+  if (!b.untested) return null;
+  const allow = (on) => api('/api/fans/allow', { allow: on });
+  return h('div', { class: 'card' }, h('div', { class: 'name' }, `Motherboard chip ${b.chips.join(' and ')}`),
+    h('p', null, b.allowed
+      ? 'Nordath Control drives the fans of this chip, on your word. If a fan does not do what you ask, give them back to the motherboard.'
+      : 'Its fans are read. Nordath Control knows how to drive them, but was never tried on a motherboard with this chip. If you let it, watch the speeds of the first minutes. If a pump is on one of the headers, say so in its Settings first.'),
+    h('div', { class: 'field' }, b.allowed
+      ? h('button', { class: 'btn', onclick: () => allow(false) }, 'Give them back to the motherboard')
+      : h('button', { class: 'btn primary', onclick: () => allow(true) }, 'Let it drive these fans')));
 }
 
 // ---------- fans
@@ -1216,6 +1024,16 @@ function fanCard(fan) {
   function build() {
     body.replaceChildren();
     editor = null;
+    // most boards cannot say that a pump is on a header: a pump must never be slow
+    if (fan.zone !== 'gpu' && (!fan.pump || fan.markedPump)) {
+      const on = !!fan.markedPump;
+      body.append(h('div', { class: 'field pumpfield' }, h('label', null, 'A pump is on this header'),
+        h('button', { class: 'switch' + (on ? ' on' : ''), role: 'switch', 'aria-checked': on, 'aria-label': 'A pump is on this header', title: 'A pump never goes under 60%, and is not placed in the case', onclick: async () => {
+          await api('/api/fan/pump', { id: fan.id, pump: !on });
+          fan = { ...fan, markedPump: !on, pump: !on, floor: Math.max(fan.floor, on ? 0 : 60) };
+          build();
+        } })));
+    }
     if (!fan.controllable) {
       body.append(h('p', null, 'This fan can be read but not driven.'));
       return;
@@ -1594,7 +1412,7 @@ function powerPage(root) {
   const chart = svg('svg', { class: 'benchchart', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Energy used each of the last 30 days' });
   P.days.forEach((d, i) => {
     const hgt = (d.kwh / max) * (H - B - 12);
-    chart.append(svg('rect', { x: L + i * bw + 1, y: H - B - hgt, width: Math.max(1, bw - 2), height: hgt, fill: i === n - 1 ? '#9db6ff' : '#6d7079' }));
+    chart.append(svg('rect', { x: L + i * bw + 1, y: H - B - hgt, width: Math.max(1, bw - 2), height: hgt, fill: i === n - 1 ? '#5b7cff' : '#6d7079' }));
   });
   const label = (x, anchor, t) => { const el = svg('text', { class: 'ax', x, y: H - 6, 'text-anchor': anchor }); el.textContent = t; return el; };
   chart.append(label(L, 'start', '30 days ago'), label(W - L, 'end', 'today'), label(W / 2, 'middle', 'most in a day: ' + kwh(max)));
@@ -1795,7 +1613,7 @@ function benchDialog() {
   const gTemp = graph((v) => v.toFixed(0) + '°C'), gPower = graph((v) => v.toFixed(0) + ' W');
   const fansBox = h('div', { class: 'bfans' });
   const box = h('div', { class: 'dialog bench', role: 'dialog', 'aria-label': 'Smart cooling benchmark' },
-    h('div', { class: 'phead' }, h('h3', null, 'Smart cooling benchmark'), h('button', { class: 'x', title: 'Hide this window (the benchmark goes on)', 'aria-label': 'Hide', onclick: () => { benchHidden = true; bench = null; renderOverlay(); } }, '×')),
+    h('div', { class: 'phead' }, h('h3', null, 'Smart cooling benchmark'), h('button', { class: 'x', title: 'Hide this window (the benchmark goes on)', 'aria-label': 'Hide', onclick: () => { benchHidden = true; bench = null; renderOverlay(); } }, icon('close'))),
     stage, barWrap, h('div', { class: 'brow' }, pct, time),
     h('div', { class: 'bgrid' }, sTemp.el, sPower.el, sLoad.el, sFans.el, sBusy.el),
     h('div', { class: 'bgraphs' }, h('div', null, h('span', { class: 'l' }, 'Temperature'), gTemp.el), h('div', null, h('span', { class: 'l' }, 'Power'), gPower.el)),
@@ -1829,7 +1647,7 @@ function openPanel(id, title, content) {
   panel = {
     id,
     content,
-    box: h('div', { class: 'dialog panel', role: 'dialog', 'aria-label': title }, h('div', { class: 'phead' }, h('h3', null, title), h('button', { class: 'x', 'aria-label': 'Close', onclick: closePanel }, '×')), h('div', { class: 'pbody' }, content.el)),
+    box: h('div', { class: 'dialog panel', role: 'dialog', 'aria-label': title }, h('div', { class: 'phead' }, h('h3', null, title), h('button', { class: 'x', 'aria-label': 'Close', onclick: closePanel }, icon('close'))), h('div', { class: 'pbody' }, content.el)),
   };
   renderOverlay();
 }
@@ -1891,7 +1709,7 @@ function renderOverlay() {
 function signature() {
   const S = state;
   switch (page) {
-    case 'fans': return (S.benchRuns || []).length + S.fans.map((f) => f.count).join('') + (fixedPercent(S.profiles.current) == null ? S.profiles.current : 'fixed') + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings) + JSON.stringify(S.layout.advice) + layoutSelected;
+    case 'fans': return (S.benchRuns || []).length + S.fans.map((f) => f.count).join('') + (fixedPercent(S.profiles.current) == null ? S.profiles.current : 'fixed') + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable + f.zone).join() + '|' + JSON.stringify(S.board) + S.gpuFans + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings) + JSON.stringify(S.layout.advice) + layoutSelected;
     case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
     case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
@@ -1910,7 +1728,12 @@ function render(force) {
   const p = PAGES.find((x) => x.id === page);
   $('#title').textContent = p.label;
   $('#sub').textContent = p.sub || '';
-  $('#ver').textContent = 'Nordath Control v' + state.version;
+  $('#ver').textContent = 'Version ' + state.version;
+  if (mounted.page !== page) {
+    const crumb = $('#crumb');
+    crumb.hidden = page === 'dashboard';
+    crumb.replaceChildren(h('a', { href: '#dashboard' }, 'Dashboard'), icon('right'), h('span', { 'aria-current': 'page' }, p.label));
+  }
   const err = state.error || state.usb.error;
   if (err) showError(err);
   const sig = page + '#' + signature();
@@ -1984,12 +1807,15 @@ async function poll() {
 }
 
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape') { if (local) { local = null; renderOverlay(); } else if (panel) closePanel(); }
+  if (ev.key === 'Escape') { if ($('#app').classList.contains('open')) { openMenu(false); $('#menu').focus(); } else if (local) { local = null; renderOverlay(); } else if (panel) closePanel(); }
   if (ev.ctrlKey && /^[0-9]$/.test(ev.key) && PAGES[(+ev.key + 9) % 10]) { ev.preventDefault(); go(PAGES[(+ev.key + 9) % 10].id); }
   if (ev.ctrlKey && ev.key.toLowerCase() === 'u') { ev.preventDefault(); api('/api/usb/unblock-all'); }
 });
 window.addEventListener('hashchange', () => { const id = location.hash.slice(1); if (PAGES.some((p) => p.id === id) && id !== page) go(id); });
 
 $('#overlay').addEventListener('pointerdown', (ev) => { if (ev.target === $('#overlay') && panel && !local && !(state && state.usb.modal)) closePanel(); });
+$('#menu').append(icon('menu'));
+$('#menu').addEventListener('click', () => openMenu(true));
+$('#shade').addEventListener('click', () => openMenu(false));
 buildSide();
 poll();

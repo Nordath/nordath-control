@@ -20,10 +20,12 @@ use std::time::Duration;
 
 const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/app.css");
-const SCRIPT: &str = include_str!("../web/app.js");
+const SCRIPT: &str = concat!(include_str!("../web/case3d.js"), "\n", include_str!("../web/app.js"));
 const ICON: &[u8] = include_bytes!("../assets/app.ico");
 /// Geist, the website's face (SIL Open Font License 1.1), from the website's own files.
 pub(crate) const FONT: &[u8] = include_bytes!("../web/fonts/Geist-variable.woff2");
+/// Plus Jakarta Sans (SIL Open Font License 1.1), which sets the Nordath wordmark and nothing else.
+const WORDMARK_FONT: &[u8] = include_bytes!("../web/fonts/PlusJakartaSans-variable.woff2");
 
 /// A request is not read past these.
 const MAX_HEAD: usize = 16 * 1024;
@@ -251,6 +253,7 @@ pub fn state_json(app: &App) -> Value {
                 "health": snap.health.get(&f.id).map(|h| h.key()),
                 "ignored": ignored.contains(&f.id),
                 "count": app.hub.fan_count(&f.id),
+                "markedPump": app.hub.is_marked_pump(&f.id),
             })
         })
         .collect();
@@ -270,6 +273,8 @@ pub fn state_json(app: &App) -> Value {
         "lights": lights,
         "notes": snap.notes,
         "driver": driver_json(&snap.driver),
+        "board": {"chips": snap.machine.chips, "untested": snap.machine.untested, "allowed": app.hub.drives_untested(), "note": snap.machine.board_note},
+        "gpuFans": snap.machine.gpu_fans,
         "usb": app.core.json(),
         "mcp": {"enabled": app.mcp.enabled(), "key": app.mcp.key()},
         "instance": instance().to_string(),
@@ -287,6 +292,14 @@ pub fn state_json(app: &App) -> Value {
             "seconds": crate::hardware::smart::total_seconds(),
             "weights": snap.smart.weights.iter().map(|(id, w)| json!({"id": id, "share": w})).collect::<Vec<_>>(),
             "pumpFloor": snap.smart.pump_floor,
+            "aio": layout.radiator().keys().collect::<Vec<_>>(),
+            "aioNote": snap.smart.doubt.as_ref().map(|d| match d {
+                crate::layout::Doubt::Changed => "The fans on the AIO are not the ones they were when the benchmark was made: run it again so that they are tested together.".to_string(),
+                crate::layout::Doubt::Beaten(id) => format!(
+                    "In the benchmark {} cooled the processor better than the AIO's fans: check in the case layout which fans are on the AIO.",
+                    fan_of(&snap.fans, id).map_or(id.as_str(), |f| f.name.as_str())
+                ),
+            }),
         },
         "benchRuns": app.hub.runs().iter().map(|r| json!({"made": r.cal.made, "placed": r.placed, "t0": r.cal.t0,
             "resistance": r.cal.resistance.iter().map(|(p, v)| json!([p, v])).collect::<Vec<_>>()})).collect::<Vec<_>>(),
@@ -363,6 +376,7 @@ fn route(app: &App, req: &Request) -> Response {
         ("GET", "/app.js") => Response::new(200, "text/javascript; charset=utf-8", SCRIPT),
         ("GET", "/icon.ico") => Response::new(200, "image/x-icon", ICON),
         ("GET", "/fonts/Geist-variable.woff2") => Response::new(200, "font/woff2", FONT),
+        ("GET", "/fonts/PlusJakartaSans-variable.woff2") => Response::new(200, "font/woff2", WORDMARK_FONT),
         ("GET", "/api/state") => Response::json(200, state_json(app)),
         ("POST", "/api/fan") => {
             let v = match body_json(req) {
@@ -427,6 +441,39 @@ fn route(app: &App, req: &Request) -> Response {
                 },
                 (Some(_), _) => Response::error(400, "Give how many fans this header drives."),
                 (None, _) => Response::error(404, "No such fan."),
+            }
+        }
+        ("POST", "/api/fan/pump") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            let snap = app.hub.snapshot();
+            match (fan_of(&snap.fans, id), v.get("pump").and_then(Value::as_bool)) {
+                (None, _) => Response::error(404, "No such fan."),
+                (_, None) => Response::error(400, "Say whether a pump is on it."),
+                // the graphics card's fans are fans, and a pump the board knows of stays one
+                (Some(f), Some(_)) if f.zone == Zone::Gpu || (f.pump && !app.hub.is_marked_pump(id)) => {
+                    Response::error(400, "This is known already.")
+                }
+                (Some(_), Some(pump)) => {
+                    app.hub.mark_pump(id, pump);
+                    Response::ok()
+                }
+            }
+        }
+        ("POST", "/api/fans/allow") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            match v.get("allow").and_then(Value::as_bool) {
+                Some(allow) => {
+                    app.hub.drive_untested(allow);
+                    Response::ok()
+                }
+                None => Response::error(400, "Say whether to allow it."),
             }
         }
         ("POST", "/api/layout") => {
@@ -1104,11 +1151,14 @@ mod tests {
     #[test]
     fn the_page_wears_the_websites_face_from_inside_the_program() {
         let app = app();
-        let font = handle(&app, PORT, TOKEN, &get("/fonts/Geist-variable.woff2", &[("cookie", "nordath=k3y")]));
-        assert_eq!(font.status, 200);
-        assert_eq!(&font.body[..4], b"wOF2", "a woff2 file");
         let css = String::from_utf8(handle(&app, PORT, TOKEN, &get("/app.css", &[("cookie", "nordath=k3y")])).body).unwrap();
-        assert!(css.contains("/fonts/Geist-variable.woff2"));
+        for path in ["/fonts/PlusJakartaSans-variable.woff2", "/fonts/Geist-variable.woff2"] {
+            let font = handle(&app, PORT, TOKEN, &get(path, &[("cookie", "nordath=k3y")]));
+            assert_eq!(font.status, 200);
+            assert_eq!(&font.body[..4], b"wOF2", "a woff2 file");
+            assert!(css.contains(path));
+        }
+        let font = handle(&app, PORT, TOKEN, &get("/fonts/Geist-variable.woff2", &[("cookie", "nordath=k3y")]));
         // nothing is loaded from outside, and the font is allowed from the program itself
         let csp = font.headers.iter().find(|(k, _)| *k == "Content-Security-Policy").unwrap();
         assert!(csp.1.contains("font-src 'self'") && !csp.1.contains("http"));
@@ -1313,6 +1363,37 @@ mod tests {
     }
 
     #[test]
+    fn a_header_can_be_marked_as_a_pump_and_unmarked() {
+        let app = app();
+        let _ = state_of(&app);
+        let fan = |app: &App, id: &str| {
+            let st = state_of(app);
+            st["fans"].as_array().unwrap().iter().find(|f| f["id"] == id).unwrap().clone()
+        };
+        let mark = |id: &str, pump: bool| status(&app, post("/api/fan/pump", &json!({"id": id, "pump": pump}).to_string()));
+        let id = "board-chassis-1";
+        assert_eq!(fan(&app, id)["markedPump"], false);
+        assert_eq!(mark(id, true), 200);
+        assert_eq!(fan(&app, id)["markedPump"], true);
+        assert_eq!(mark(id, false), 200);
+        assert_eq!(fan(&app, id)["markedPump"], false);
+        // the cooler's own pump stays one, and the graphics card has none
+        assert_eq!(mark("cooler-pump", false), 400);
+        assert_eq!(mark("gpu-fan", true), 400);
+        assert_eq!(mark("nope", true), 404);
+        assert_eq!(status(&app, post("/api/fan/pump", &json!({"id": id}).to_string())), 400);
+    }
+
+    #[test]
+    fn driving_an_untried_chip_is_the_players_choice() {
+        let app = app();
+        assert_eq!(state_of(&app)["board"]["allowed"], false);
+        assert_eq!(status(&app, post("/api/fans/allow", r#"{"allow":true}"#)), 200);
+        assert_eq!(state_of(&app)["board"]["allowed"], true);
+        assert_eq!(status(&app, post("/api/fans/allow", "{}")), 400);
+    }
+
+    #[test]
     fn where_the_fans_are_is_kept_checked_and_shown() {
         let app = app();
         let state = state_of(&app);
@@ -1333,6 +1414,15 @@ mod tests {
         assert_eq!(now["layout"]["settings"]["counts"]["top"], 2);
         // the place the page chose is kept, and it does not change how many fans the player said the header has
         assert_eq!(now["layout"]["settings"]["fans"][id.as_str()][0]["slot"], "f1");
+        // nobody said the fans are on an AIO; once said, it is kept and shown beside what the benchmark found
+        assert_eq!(now["smart"]["aio"], json!([]));
+        let mut wet = body.clone();
+        wet["fans"][id.as_str()][1]["aio"] = json!(true);
+        assert_eq!(status(&app, post("/api/layout", &wet.to_string())), 200);
+        let now = state_of(&app);
+        assert_eq!(now["layout"]["settings"]["fans"][id.as_str()][1]["aio"], true);
+        assert_eq!(now["layout"]["settings"]["fans"][id.as_str()][0]["aio"], false);
+        assert_eq!(now["smart"]["aio"], json!([id]));
         assert_eq!(
             now["fans"].as_array().unwrap().iter().find(|f| f["id"] == id.as_str()).unwrap()["count"],
             1
