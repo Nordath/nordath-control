@@ -378,9 +378,9 @@ mod imp {
     const WIN_H: i32 = 430;
     // the palette of web/app.css (the website's: near-black, near-white text, one blue), for what is drawn here and not by the page
     const BACK: u32 = rgb(0x0B, 0x0B, 0x0E);
-    const SIDE: u32 = rgb(0x0B, 0x0B, 0x0E);
+    const SIDE: u32 = rgb(0x1C, 0x1D, 0x23);
     const LINE: u32 = rgb(0x2A, 0x2B, 0x32);
-    const ACCENT: u32 = rgb(0x9D, 0xB6, 0xFF);
+    const ACCENT: u32 = rgb(0x5B, 0x7C, 0xFF);
     const SOFT: u32 = rgb(0xA1, 0xA7, 0xB3);
     const WHITE: u32 = rgb(0xF5, 0xF6, 0xF8);
 
