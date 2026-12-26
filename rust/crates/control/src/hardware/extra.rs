@@ -850,7 +850,7 @@ fn registry_dword(sub: &str, name: &str) -> Option<u32> {
     (r == 0).then_some(v)
 }
 
-fn registry_text(sub: &str, name: &str) -> Option<String> {
+pub(super) fn registry_text(sub: &str, name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     let mut buf = [0u16; 256];
     let mut size = (buf.len() * 2) as u32;

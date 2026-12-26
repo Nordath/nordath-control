@@ -3,6 +3,8 @@
 //! what is behind it: the real machine (`system`) or a made-up one (`Demo`, with `--demo`). A new kind of device is one more implementation
 //! that adds its sensors, fans and lights to what is already there.
 
+#[cfg(windows)]
+mod adl;
 pub mod amd;
 pub mod aura;
 pub mod demo;
@@ -23,6 +25,8 @@ pub mod readings;
 mod sdk;
 pub mod smart;
 pub mod superio;
+mod superio_ec;
+mod superio_ite;
 #[cfg(windows)]
 mod windows;
 
@@ -207,6 +211,19 @@ pub struct Monitor {
 }
 
 /// Everything Nordath Control can read and drive. Every call may take a while (a driver, a USB device): the callers are threads, never the window.
+/// See [`Hardware::machine`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Machine {
+    /// The motherboard's chips that read its fans, by name.
+    pub chips: Vec<String>,
+    /// One of them could be driven, but Nordath Control was never tried on a board with it.
+    pub untested: bool,
+    /// Why the motherboard's fans are not there, when they are not.
+    pub board_note: Option<String>,
+    /// How many fans the graphics card says it has.
+    pub gpu_fans: Option<u8>,
+}
+
 pub trait Hardware: Send + Sync {
     fn sensors(&self) -> Vec<Sensor>;
     fn fans(&self) -> Vec<Fan>;
@@ -219,6 +236,14 @@ pub trait Hardware: Send + Sync {
     fn notes(&self) -> Vec<String> {
         Vec::new()
     }
+    /// What is known of the motherboard's chips and of the graphics card's fans besides their readings.
+    fn machine(&self) -> Machine {
+        Machine::default()
+    }
+
+    /// Whether the player allows the fans of a chip that was never tried on a real board to be driven. Taken back, those fans go back to the board.
+    fn allow_untested(&self, _allow: bool) {}
+
     /// The state of the driver that the motherboard's chip needs, or `None` when nothing is wanted (it works, or there is none to want).
     fn driver(&self) -> Option<driver::Driver> {
         None

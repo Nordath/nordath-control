@@ -98,7 +98,7 @@ pub fn run(snap: &Snapshot, facts: &Facts) -> Vec<Check> {
         add(
             "Graphics card",
             Status::Warn,
-            "No NVIDIA card was found through its driver (another make is not read yet).",
+            "No NVIDIA or AMD card was found through its driver (another make is not read yet).",
         );
     }
     let board = count(|z| z != Zone::Gpu);
@@ -108,7 +108,13 @@ pub fn run(snap: &Snapshot, facts: &Facts) -> Vec<Check> {
         add(
             "Case and cooler fans",
             Status::Warn,
-            "None can be driven yet (the driver, and a chip Nordath Control knows, are needed).",
+            match &snap.machine.board_note {
+                Some(why) => why,
+                None if snap.machine.untested => {
+                    "They are read. Driving them waits for your word on the Fans page: Nordath Control was never tried on this motherboard's chip."
+                }
+                None => "None can be driven yet (the driver, and a chip Nordath Control knows, are needed).",
+            },
         );
     }
     let card = count(|z| z == Zone::Gpu);

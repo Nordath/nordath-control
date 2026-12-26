@@ -66,6 +66,14 @@ const FANS: [(&str, &str, Zone, bool, u8, u8); 10] = [
 ];
 
 impl Hardware for Demo {
+    fn machine(&self) -> super::Machine {
+        super::Machine {
+            chips: vec!["NCT6701D".into()],
+            gpu_fans: Some(3),
+            ..Default::default()
+        }
+    }
+
     fn monitors(&self) -> Vec<super::Monitor> {
         vec![super::Monitor {
             id: "mon0".into(),

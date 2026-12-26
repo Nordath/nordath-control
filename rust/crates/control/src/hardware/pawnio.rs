@@ -4,7 +4,7 @@
 //! LGPL-2.1 and comes from `namazso/PawnIO.Modules` (see `assets/pawnio`).
 
 use super::ene::{self, Smbus, Stick};
-use super::superio::{FanReading, Io, Nuvoton};
+use super::superio::{Detected, FanReading, Io, Reading, SuperIo, CONFIG_PORTS};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -202,48 +202,70 @@ impl Io for Lpc<'_> {
     }
 }
 
-/// The motherboard's chip, found through the driver.
+/// A Super I/O chip of the motherboard, reached through the driver.
 pub struct Board {
     module: Module,
     bus: IsaBus,
-    chip: Nuvoton,
+    chip: SuperIo,
 }
 
 // the handles are used from one thread at a time, behind the owner's lock
 unsafe impl Send for Board {}
 
+/// What was found at the two places a board can have a chip.
+#[derive(Default)]
+pub struct Boards {
+    pub chips: Vec<Board>,
+    /// Chips nobody here knows, by the number they give themselves.
+    pub unknown: Vec<u16>,
+    pub errors: Vec<String>,
+}
+
 impl Board {
-    /// `Ok(None)` when the driver works but the board's chip is not one Nordath Control knows.
-    pub fn open() -> Result<Option<Board>, String> {
+    /// Looks at both places; one that fails does not hide the other. `name` is the motherboard's maker and model.
+    pub fn find(name: &str) -> Result<Boards, String> {
         let dir = install_dir().ok_or("PawnIO is not installed")?;
-        let module = Module::open(&dir, LPC_IO)?;
-        let bus = IsaBus::new();
-        for slot in [0u64, 1] {
+        let mut out = Boards::default();
+        for (slot, port) in CONFIG_PORTS.iter().enumerate() {
+            // each chip keeps a module of its own: the module remembers one chip's ports
+            let module = Module::open(&dir, LPC_IO)?;
+            let bus = IsaBus::new();
             let found = bus.with(|| {
-                module.call("ioctl_select_slot", &[slot], 0)?;
-                Nuvoton::detect(&mut Lpc(&module))
-            })?;
-            if let Some(chip) = found {
-                return Ok(Some(Board { module, bus, chip }));
+                module.call("ioctl_select_slot", &[slot as u64], 0)?;
+                SuperIo::detect(&mut Lpc(&module), *port, name)
+            });
+            match found {
+                Ok(Detected::Chip(chip)) => out.chips.push(Board { module, bus, chip: *chip }),
+                Ok(Detected::Unknown(id)) => out.unknown.push(id),
+                Ok(Detected::Nothing) => {}
+                Err(e) => out.errors.push(e),
             }
         }
-        Ok(None)
+        Ok(out)
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.chip.chip.name()
     }
 
     pub fn fans(&self) -> Result<Vec<FanReading>, String> {
         self.bus.with(|| self.chip.fans(&mut Lpc(&self.module)))
     }
 
-    pub fn temperatures(&self) -> Result<Vec<(&'static str, &'static str, f32)>, String> {
+    pub fn temperatures(&self) -> Result<Vec<Reading>, String> {
         self.bus.with(|| self.chip.temperatures(&mut Lpc(&self.module)))
     }
 
-    pub fn voltages(&self) -> Result<Vec<(&'static str, &'static str, f32)>, String> {
+    pub fn voltages(&self) -> Result<Vec<Reading>, String> {
         self.bus.with(|| self.chip.voltages(&mut Lpc(&self.module)))
     }
 
     pub fn can_drive(&self) -> bool {
         self.chip.can_drive()
+    }
+
+    pub fn tested(&self) -> bool {
+        self.chip.tested()
     }
 
     /// Drives a fan channel at a percent, or gives it back to the chip (`None`).

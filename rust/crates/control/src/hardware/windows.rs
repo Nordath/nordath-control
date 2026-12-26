@@ -1,8 +1,9 @@
 // Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
 //! The real machine, as far as it can be reached without a driver of Nordath Control's own: the processor and memory load from Windows, and the NVIDIA
-//! card's temperature, load, power and fans through its management library. The processor's temperature and the motherboard's fans need a
-//! kernel driver and are not here; the fans and lights of other makers are added as their own implementations.
+//! card's temperature, load, power and fans through its management library (a Radeon is read through AMD's). The processor's temperature and the
+//! motherboard's fans go through the PawnIO driver (`pawnio.rs`).
 
+use super::adl::{Adl, Reading as Radeon};
 use super::aura::{self, Aura, Pipe};
 use super::driver::{self, Driver};
 use super::extra::Extra;
@@ -10,7 +11,8 @@ use super::nvapi;
 use super::nvml::Nvml;
 use super::pawnio::{self, Board, Cpu, Dram};
 use super::sdk::AuraSdk;
-use super::{Effect, Fan, Hardware, Kind, Light, LightZone, Sensor, Zone};
+use super::superio::Role;
+use super::{Effect, Fan, Hardware, Kind, Light, LightZone, Machine, Sensor, Zone};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -107,7 +109,7 @@ fn disks() -> Vec<(char, f32)> {
 enum BoardState {
     /// Not looked for yet, or the driver was not there the last time.
     Unknown,
-    Ready(Board),
+    Ready(Vec<Board>),
     /// Looked for and not usable; the reason is in the notes.
     Unusable(String),
 }
@@ -128,8 +130,20 @@ struct Ram {
     lights: Vec<Light>,
 }
 
+/// How the readings and fans of the board's first and second chip are called.
+fn board_id(chip: usize) -> String {
+    if chip == 0 {
+        "board".into()
+    } else {
+        format!("board{}", chip + 1)
+    }
+}
+
 pub struct System {
     nvml: Option<Nvml>,
+    adl: Option<Adl>,
+    /// The player allows chips that were never tried on a real board to be driven.
+    allowed: AtomicBool,
     /// ASUS's lighting SDK (motherboard, memory, ARGB headers), the first choice; the raw controller below is the way without it.
     sdk: Option<AuraSdk>,
     aura: Arc<Mutex<Option<Aura>>>,
@@ -210,6 +224,8 @@ impl System {
         }
         System {
             nvml: Nvml::load(),
+            adl: Adl::load(),
+            allowed: AtomicBool::new(false),
             ram,
             gpu_rgb,
             gpu_light: Mutex::new(Light::default()),
@@ -232,11 +248,31 @@ impl System {
         if !matches!(*board, BoardState::Unknown) || !pawnio::installed() {
             return;
         }
-        *board = match Board::open() {
-            Ok(Some(b)) => BoardState::Ready(b),
-            Ok(None) => {
-                BoardState::Unusable("The motherboard's chip is not one Nordath Control knows yet, so its fans are not read.".into())
-            }
+        const BIOS: &str = r"HARDWARE\DESCRIPTION\System\BIOS";
+        let name = ["BaseBoardManufacturer", "BaseBoardProduct"]
+            .iter()
+            .filter_map(|v| super::extra::registry_text(BIOS, v))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let found = Board::find(&name);
+        match &found {
+            Ok(b) => crate::winapi::log(&format!(
+                "motherboard chips ({name}): found {:?}, unknown {:04X?}, errors {:?}",
+                b.chips.iter().map(Board::name).collect::<Vec<_>>(),
+                b.unknown,
+                b.errors
+            )),
+            Err(e) => crate::winapi::log(&format!("motherboard chips ({name}): {e}")),
+        }
+        *board = match found {
+            Ok(b) if !b.chips.is_empty() => BoardState::Ready(b.chips),
+            Ok(b) => BoardState::Unusable(match (b.unknown.first(), b.errors.first()) {
+                (_, Some(e)) => format!("The motherboard's chip could not be read: {e}."),
+                (Some(id), None) => format!(
+                    "The chip of this motherboard ({name}, chip {id:04X}) is not one Nordath Control knows yet, so its fans are not read. Tell us these two names and it can be added."
+                ),
+                (None, None) => format!("No fan chip answered on this motherboard ({name}). Laptops and ready-made PCs often keep their fans to themselves."),
+            }),
             Err(e) => BoardState::Unusable(format!("The motherboard's chip could not be opened: {e}.")),
         };
     }
@@ -251,6 +287,11 @@ impl System {
             Ok(c) => CpuState::Ready(c),
             Err(_) => CpuState::Unusable,
         };
+    }
+
+    /// The Radeons are numbered after the NVIDIA cards.
+    fn radeon_index(&self, n: usize) -> usize {
+        self.nvml.as_ref().map_or(0, |v| v.gpus.len()) + n
     }
 
     fn cpu_load(&self) -> Option<f32> {
@@ -325,12 +366,33 @@ impl Hardware for System {
             }
         }
         self.probe_board();
-        if let BoardState::Ready(b) = &*self.board.lock().unwrap() {
-            for (id, name, t) in b.temperatures().unwrap_or_default() {
-                add(format!("board-{id}-temp"), name, "Motherboard", Kind::Temp, t);
+        if let BoardState::Ready(chips) = &*self.board.lock().unwrap() {
+            for (i, b) in chips.iter().enumerate() {
+                let board = board_id(i);
+                for (id, name, t) in b.temperatures().unwrap_or_default() {
+                    add(format!("{board}-{id}-temp"), name, "Motherboard", Kind::Temp, t);
+                }
+                for (id, name, v) in b.voltages().unwrap_or_default() {
+                    add(format!("{board}-{id}-volts"), name, "Voltage", Kind::Volts, v);
+                }
             }
-            for (id, name, v) in b.voltages().unwrap_or_default() {
-                add(format!("board-{id}-volts"), name, "Voltage", Kind::Volts, v);
+        }
+        for (n, card) in self.adl.iter().flat_map(|a| &a.cards).enumerate() {
+            let Some(log) = self.adl.as_ref().and_then(|a| a.card(card)) else {
+                continue;
+            };
+            let i = self.radeon_index(n);
+            for (id, name, kind, r) in [
+                ("temp", "Temperature", Kind::Temp, Radeon::Temperature),
+                ("clock", "Clock", Kind::Mhz, Radeon::Clock),
+                ("memory-clock", "Memory clock", Kind::Mhz, Radeon::MemoryClock),
+                ("memory-temp", "Memory temperature", Kind::Temp, Radeon::MemoryTemperature),
+                ("load", "Load", Kind::Load, Radeon::Load),
+                ("power", "Power", Kind::Watts, Radeon::Power),
+            ] {
+                if let Some(v) = log.get(r) {
+                    add(format!("gpu{i}-{id}"), name, &card.label(), kind, v);
+                }
             }
         }
         if let Some(nvml) = &self.nvml {
@@ -416,45 +478,35 @@ impl Hardware for System {
 
     fn fans(&self) -> Vec<Fan> {
         let mut out = Vec::new();
-        if let BoardState::Ready(b) = &*self.board.lock().unwrap() {
-            // every header the chip has, a stopped one as 0 RPM, as Armoury Crate lists them; its names and order, checked against its speeds
-            let mut readings = b.fans().unwrap_or_default();
-            let order = |channel: usize| match channel {
-                1 => 0,
-                4 => 1,
-                0 => 2,
-                2 => 3,
-                3 => 4,
-                5 => 5,
-                _ => 6,
-            };
-            readings.sort_by_key(|r| order(r.channel));
-            for r in readings {
-                let (name, zone, pump) = match r.channel {
-                    6 => ("AIO Pump".to_string(), Zone::Cooler, true),
-                    1 => ("CPU Fan".to_string(), Zone::Case, false),
-                    4 => ("CPU OPT Fan".to_string(), Zone::Case, false),
-                    0 => ("Chassis Fan 1".to_string(), Zone::Case, false),
-                    2 => ("Chassis Fan 2".to_string(), Zone::Case, false),
-                    3 => ("Chassis Fan 3".to_string(), Zone::Case, false),
-                    _ => ("Chassis Fan 4".to_string(), Zone::Case, false),
-                };
-                out.push(Fan {
-                    id: format!("board-fan{}", r.channel + 1),
-                    name,
-                    zone,
-                    pump,
+        let allowed = self.allowed.load(Ordering::SeqCst);
+        if let BoardState::Ready(chips) = &*self.board.lock().unwrap() {
+            for (i, b) in chips.iter().enumerate() {
+                let drivable = b.can_drive() && (b.tested() || allowed);
+                out.extend(b.fans().unwrap_or_default().into_iter().map(|r| Fan {
+                    id: format!("{}-fan{}", board_id(i), r.channel + 1),
+                    zone: if r.role == Role::Pump { Zone::Cooler } else { Zone::Case },
+                    pump: r.role == Role::Pump,
                     rpm: r.rpm,
                     percent: r.percent,
-                    controllable: b.can_drive(),
-                    // a processor's fan and a pump must never be near a stop; a case fan may be slow but not still
-                    floor: match r.channel {
-                        6 => 60,
-                        1 | 4 => 30,
-                        _ => 20,
-                    },
-                });
+                    controllable: drivable && r.drivable,
+                    floor: r.role.floor(),
+                    name: if i == 0 { r.name } else { format!("{} (second chip)", r.name) },
+                }));
             }
+        }
+        for (n, card) in self.adl.iter().flat_map(|a| &a.cards).enumerate() {
+            let log = self.adl.as_ref().and_then(|a| a.card(card));
+            let read = |r| log.as_ref().and_then(|l| l.get(r));
+            out.push(Fan {
+                id: format!("gpu{}-fan", self.radeon_index(n)),
+                name: format!("GPU fans ({})", card.name),
+                zone: Zone::Gpu,
+                pump: false,
+                rpm: read(Radeon::FanRpm).map(|v| v as u32),
+                percent: read(Radeon::FanPercent).map(|v| v.min(100.0) as u8),
+                controllable: false,
+                floor: 30,
+            });
         }
         let Some(nvml) = &self.nvml else { return out };
         out.extend(nvml.gpus.iter().map(|gpu| Fan {
@@ -471,11 +523,22 @@ impl Hardware for System {
     }
 
     fn set_fan(&self, id: &str, percent: Option<u8>) -> Result<(), String> {
-        if let Some(channel) = id.strip_prefix("board-fan").and_then(|n| n.parse::<usize>().ok()) {
-            return match &*self.board.lock().unwrap() {
-                BoardState::Ready(b) => b.set_fan(channel.wrapping_sub(1), percent),
-                _ => Err("The motherboard's chip is not available.".into()),
+        if id.starts_with("board") {
+            let BoardState::Ready(chips) = &*self.board.lock().unwrap() else {
+                return Err("The motherboard's chip is not available.".into());
             };
+            let (b, channel) = chips
+                .iter()
+                .enumerate()
+                .find_map(|(i, b)| {
+                    let n = id.strip_prefix(&board_id(i))?.strip_prefix("-fan")?.parse::<usize>().ok()?;
+                    Some((b, n.checked_sub(1)?))
+                })
+                .ok_or_else(|| format!("No fan called {id}."))?;
+            if percent.is_some() && !b.tested() && !self.allowed.load(Ordering::SeqCst) {
+                return Err(format!("Driving the fans of the {} was not allowed.", b.name()));
+            }
+            return b.set_fan(channel, percent);
         }
         let nvml = self.nvml.as_ref().ok_or("No graphics card to drive.")?;
         let index = id
@@ -611,11 +674,36 @@ impl Hardware for System {
     }
 
     fn notes(&self) -> Vec<String> {
-        let mut notes = self.notes.clone();
-        if let BoardState::Unusable(why) = &*self.board.lock().unwrap() {
-            notes.push(why.clone());
+        self.notes.clone()
+    }
+
+    fn machine(&self) -> Machine {
+        let mut out = Machine {
+            gpu_fans: self
+                .nvml
+                .as_ref()
+                .and_then(|n| n.gpus.first().map(|g| n.fans(g.index)))
+                .filter(|n| *n > 0)
+                .map(|n| n.min(3) as u8),
+            ..Machine::default()
+        };
+        match &*self.board.lock().unwrap() {
+            BoardState::Ready(chips) => {
+                out.chips = chips.iter().map(|b| b.name().to_string()).collect();
+                out.untested = chips.iter().any(|b| b.can_drive() && !b.tested());
+            }
+            BoardState::Unusable(why) => out.board_note = Some(why.clone()),
+            BoardState::Unknown => {}
         }
-        notes
+        out
+    }
+
+    fn allow_untested(&self, allow: bool) {
+        if self.allowed.swap(allow, Ordering::SeqCst) && !allow {
+            if let BoardState::Ready(chips) = &*self.board.lock().unwrap() {
+                chips.iter().filter(|b| !b.tested()).for_each(Board::give_back_all);
+            }
+        }
     }
 
     fn driver(&self) -> Option<Driver> {
@@ -652,8 +740,8 @@ impl Hardware for System {
     }
 
     fn restore(&self) {
-        if let BoardState::Ready(b) = &*self.board.lock().unwrap() {
-            b.give_back_all();
+        if let BoardState::Ready(chips) = &*self.board.lock().unwrap() {
+            chips.iter().for_each(Board::give_back_all);
         }
         for (_, stop) in self.twinkle.lock().unwrap().drain() {
             stop.store(true, Ordering::SeqCst);
