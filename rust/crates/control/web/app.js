@@ -42,6 +42,9 @@ const ICONS = {
   "power": "<path d=\"M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z\" />",
   "locate": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><line x1=\"22\" x2=\"18\" y1=\"12\" y2=\"12\" /><line x1=\"6\" x2=\"2\" y1=\"12\" y2=\"12\" /><line x1=\"12\" x2=\"12\" y1=\"6\" y2=\"2\" /><line x1=\"12\" x2=\"12\" y1=\"22\" y2=\"18\" />",
   "northstar": "<path d=\"M12 2l1.7 7.3L20 12l-6.3 2.7L12 22l-1.7-7.3L4 12l6.3-2.7z\" />",
+  "support": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><path d=\"m4.93 4.93 4.24 4.24\" /><path d=\"m14.83 9.17 4.24-4.24\" /><path d=\"m14.83 14.83 4.24 4.24\" /><path d=\"m9.17 14.83-4.24 4.24\" /><circle cx=\"12\" cy=\"12\" r=\"4\" />",
+  "website": "<circle cx=\"12\" cy=\"12\" r=\"10\" /><path d=\"M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20\" /><path d=\"M2 12h20\" />",
+  "out": "<path d=\"M7 7h10v10\" /><path d=\"M7 17 17 7\" />",
   "menu": "<path d=\"M4 5h16\" /><path d=\"M4 12h16\" /><path d=\"M4 19h16\" />",
   "close": "<path d=\"M18 6 6 18\" /><path d=\"m6 6 12 12\" />",
   "down": "<path d=\"m6 9 6 6 6-6\" />",
@@ -75,6 +78,12 @@ const PAGES = [
   { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter, or a fan slower, than it used to be at the same load?' },
   { id: 'check', label: 'Self-check', sub: 'What works on this PC, what does not, and what to do about it.' },
   { id: 'mcp', label: 'MCP', sub: 'Let an AI assistant read your sensors and drive your fans and lights.' },
+];
+
+// the bottom of the menu, as on the website
+const LINKS = [
+  ['support', 'Contact & Support', 'https://nordath.com/contact'],
+  ['website', 'Website', 'https://nordath.com'],
 ];
 
 let state = null;
@@ -142,6 +151,8 @@ function buildSide() {
       h('button', { class: 'item' + (p.id === page ? ' on' : ''), 'aria-current': p.id === page && 'page', 'data-page': p.id, onclick: () => go(p.id) }, icon(p.id), p.label)
     );
   }
+  side.append(h('div', { class: 'foot' }, LINKS.map(([name, label, href]) =>
+    h('a', { class: 'item', href, target: '_blank', rel: 'noopener noreferrer' }, icon(name), label, icon('out', 'out')))));
 }
 
 // on a narrow window the side column is a drawer
