@@ -161,15 +161,14 @@ h1 { font-size: 44px; line-height: 1.08; letter-spacing: -.04em; margin: 0; }
 .actions.inline { margin: 0 0 16px; }
 
 /* one choice of a row: the open one filled */
-.tabs { display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0 8px; }
-.tab, .chip {
+.chip {
   display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px; border: 0; border-radius: 10px; background: var(--card); color: var(--soft);
   font-size: 15px; transition: background-color .2s, color .2s;
 }
-.tab:hover, .chip:hover:not(:disabled) { background: var(--hover); color: var(--text); }
-.card .chip, .section .chip, .profiles .chip, .dialog .tab { background: var(--hover); }
-.section .chip:hover, .profiles .chip:hover:not(:disabled), .dialog .tab:hover { background: var(--hover-soft); }
-.tab.on, .tab.on:hover, .profiles .chip.on, .profiles .chip.on:hover:not(:disabled), .profiles .chipwrap.on .chip, .dialog .tab.on { background: var(--fill); color: var(--on-fill); font-weight: 500; }
+.chip:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.card .chip, .section .chip, .profiles .chip { background: var(--hover); }
+.section .chip:hover, .profiles .chip:hover:not(:disabled) { background: var(--hover-soft); }
+.profiles .chip.on, .profiles .chip.on:hover:not(:disabled), .profiles .chipwrap.on .chip { background: var(--fill); color: var(--on-fill); font-weight: 500; }
 .chip:disabled { opacity: .45; }
 .profiles .chip.on:disabled { opacity: 1; }
 .chipwrap { display: inline-flex; align-items: stretch; }
@@ -179,7 +178,9 @@ h1 { font-size: 44px; line-height: 1.08; letter-spacing: -.04em; margin: 0; }
 .chipx:hover { color: var(--danger); }
 .chipwrap.on .chipx:hover { color: #a2402f; }
 .seg { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; border-radius: 10px; background: var(--ground); box-shadow: var(--quiet); }
-.seg button { flex: 1 1 auto; min-height: 36px; padding: 0 12px; border: 0; border-radius: 10px; background: none; color: var(--soft); font-size: 14px; font-weight: 500; white-space: nowrap; transition: background-color .15s, color .15s; }
+.seg.fit { width: fit-content; max-width: 100%; margin: 16px 0 8px; }
+.seg button { flex: 1 1 auto; min-height: 40px; padding: 0 12px; border: 0; border-radius: 10px; background: none; color: var(--soft); font-size: 14px; font-weight: 500; white-space: nowrap; transition: background-color .15s, color .15s; }
+.seg.fit button { flex: none; }
 .seg button:hover { background: var(--hover); color: var(--text); }
 .seg button.on { background: var(--fill); color: var(--on-fill); }
 
@@ -245,7 +246,7 @@ select { cursor: pointer; }
 .switch:disabled { opacity: .45; }
 .section h2 .switch { margin-left: auto; }
 .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 20px; }
-.toolbar .tabs { margin: 0; }
+.toolbar .seg.fit { margin: 0; }
 .cmark { flex: none; width: 28px; height: 28px; border-radius: 50%; text-align: center; line-height: 28px; font-size: 14px; font-weight: 500; background: var(--hover); }
 .dev.check { align-items: flex-start; gap: 16px; }
 .check.ok .cmark { color: var(--ok); background: rgba(var(--ok-rgb),.1); }

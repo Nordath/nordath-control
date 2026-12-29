@@ -1070,9 +1070,9 @@ function fanCard(fan) {
       refresh();
       return;
     }
-    const tabs = h('div', { class: 'tabs' });
+    const tabs = h('div', { class: 'seg fit', role: 'group' });
     for (const [key, label] of [['auto', 'Auto'], ['fixed', 'Fixed'], ['curve', 'Curve'], ['smart', 'Smart']].filter(([k]) => k !== 'smart' || (state.smart.made || setting.mode === 'smart')))
-      tabs.append(h('button', { class: 'tab' + (setting.mode === key ? ' on' : ''), onclick: () => { setting.mode = key; save(true); build(); } }, label));
+      tabs.append(h('button', { class: setting.mode === key ? 'on' : '', 'aria-pressed': String(setting.mode === key), onclick: () => { setting.mode = key; save(true); build(); } }, label));
     body.append(tabs);
     if (setting.mode === 'auto') body.append(h('p', null, 'The device runs this fan on its own curve.'));
     if (setting.mode === 'smart') {
@@ -1250,7 +1250,7 @@ function lightPanel(zone, l, changed) {
     body.replaceChildren();
     const tabs = h('div', { class: 'seg', role: 'tablist' });
     for (const [k, label] of [['static', 'Static'], ['effect', 'Effect'], ['off', 'Off']])
-      tabs.append(h('button', { class: mode() === k ? 'on' : '', role: 'tab', 'aria-selected': mode() === k, onclick: () => setEffect(k === 'effect' ? (mode() === 'effect' ? l.effect : 'breathing') : k) }, label));
+      tabs.append(h('button', { class: mode() === k ? 'on' : '', role: 'tab', 'aria-selected': String(mode() === k), onclick: () => setEffect(k === 'effect' ? (mode() === 'effect' ? l.effect : 'breathing') : k) }, label));
     body.append(tabs);
     if (mode() === 'effect') {
       const list = h('div', { class: 'seg effects' });
@@ -1578,8 +1578,8 @@ function usbPage(root) {
   const usb = state.usb;
   const used = usb.categories.filter((c) => usb.devices.some((d) => d.category === c));
   if (!used.includes(usbTab)) usbTab = used[0] || usb.categories[0];
-  const tabs = h('div', { class: 'tabs' });
-  for (const c of used) tabs.append(h('button', { class: 'tab' + (c === usbTab ? ' on' : ''), onclick: () => { usbTab = c; render(true); } }, c));
+  const tabs = h('div', { class: 'seg fit', role: 'group' });
+  for (const c of used) tabs.append(h('button', { class: c === usbTab ? 'on' : '', 'aria-pressed': String(c === usbTab), onclick: () => { usbTab = c; render(true); } }, c));
   const any = usb.devices.some((d) => d.blocked);
   root.append(h('div', { class: 'toolbar' }, tabs, h('button', { class: 'btn', disabled: !any, onclick: () => api('/api/usb/unblock-all') }, 'Unblock all')));
   if (!usb.loaded) root.append(emptyCard('Reading the devices...', ''));
