@@ -387,7 +387,7 @@ void main(){vec3 v=normalize(eye-P),n=normalize(N);if(dot(n,v)<0.)n=-n;float nv=
     const seen = (p) => [p[0] * fx, p[1], p[2]];
     // the fans on the AIO that are side by side share one radiator, just inside them
     const rads = [];
-    for (const sl of cs.slots.filter((q) => placed.get(q.id)?.p.aio)) {
+    for (const sl of cs.slots.filter((q) => (placed.has(q.id) ? placed.get(q.id).p.aio : !!lay.radiator && q.id[0] === lay.radiator[0]))) {
       const c = local(sl), r = rads.find((q) => q.face === sl.face && dist3(q.last, c) < 1.4);
       if (r) { r.last = c; continue; }
       rads.push({ face: sl.face, first: c, last: c, n: along(sl.dir) });

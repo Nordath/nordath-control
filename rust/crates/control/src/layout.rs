@@ -89,6 +89,8 @@ pub struct Layout {
     pub front_right: bool,
     /// How many fans the player says each side of the case has, by row key (`front`, `top`, ...); a side not named has its usual number.
     pub counts: BTreeMap<String, usize>,
+    /// The side of the case the radiator of the processor's liquid cooler (an AIO) is on, by row key.
+    pub radiator_at: Option<String>,
     /// The fans of each header, by header id (as many as the player says it drives).
     pub fans: BTreeMap<String, Vec<Placement>>,
 }
@@ -100,6 +102,7 @@ impl Default for Layout {
             gpu_fans: None,
             front_right: false,
             counts: BTreeMap::new(),
+            radiator_at: None,
             fans: BTreeMap::new(),
         }
     }
@@ -501,6 +504,7 @@ impl Layout {
             "gpu": gpu_name(self.gpu),
             "gpuFans": self.gpu_fans,
             "frontRight": self.front_right,
+            "radiator": self.radiator_at,
             "counts": rows().iter().map(|r| (r.key.to_string(), json!(self.counts.get(r.key).copied().unwrap_or(r.default).min(r.max)))).collect::<serde_json::Map<String, Value>>(),
             "fans": self.fans.iter().map(|(id, list)| (id.clone(), Value::Array(list.iter().map(|p| json!({
                 "face": face_name(p.face), "flow": flow_name(p.flow), "angle": p.angle,
@@ -523,6 +527,10 @@ impl Layout {
                 .map(|n| n as u8),
             front_right: v.get("frontRight").and_then(Value::as_bool).unwrap_or(false),
             counts: BTreeMap::new(),
+            radiator_at: v
+                .get("radiator")
+                .and_then(Value::as_str)
+                .and_then(|k| rows().iter().find(|r| r.key == k).map(|r| r.key.to_string())),
             fans: BTreeMap::new(),
         };
         if let Some(counts) = v.get("counts").and_then(Value::as_object) {
@@ -544,6 +552,16 @@ impl Layout {
                     out.fans.insert(id.clone(), placed);
                 }
             }
+        }
+        // a layout made before the radiator's side was asked says it by the fans that are on it
+        if out.radiator_at.is_none() {
+            let wet = out.fans.values().flatten().find(|p| p.aio);
+            out.radiator_at = wet.and_then(|p| rows().iter().find(|r| r.face == p.face).map(|r| r.key.to_string()));
+        }
+        // only a fan of the radiator's side can be on it
+        let side = rows().iter().find(|r| Some(r.key) == out.radiator_at.as_deref()).map(|r| r.face);
+        for p in out.fans.values_mut().flatten() {
+            p.aio &= side == Some(p.face);
         }
         out
     }
@@ -1057,8 +1075,27 @@ mod tests {
         l.front_right = true;
         l.gpu_fans = Some(2);
         l.fans.get_mut("a").unwrap()[1].aio = true;
+        l.radiator_at = Some("top".into());
         l.counts = BTreeMap::from([("top".to_string(), 2), ("side".to_string(), 1)]);
         assert_eq!(Layout::from_json(&l.to_json()), l);
+        // an older file has no side for the radiator: its fans say it
+        let mut old = l.to_json();
+        old.as_object_mut().unwrap().remove("radiator");
+        assert_eq!(Layout::from_json(&old).radiator_at.as_deref(), Some("top"));
+        // and one can be said before any fan is placed
+        assert_eq!(
+            Layout::from_json(&json!({"radiator": "front"})).radiator_at.as_deref(),
+            Some("front")
+        );
+        assert_eq!(Layout::from_json(&json!({"radiator": "moon"})).radiator_at, None);
+        // a fan of another side is not on the radiator, whatever the file says
+        let mut wide = layout(&[("a", vec![p(Face::Top, Flow::Exhaust, 0), p(Face::Rear, Flow::Exhaust, 0)])]);
+        wide.radiator_at = Some("top".into());
+        for fan in wide.fans.get_mut("a").unwrap() {
+            fan.aio = true;
+        }
+        let back = Layout::from_json(&wide.to_json());
+        assert_eq!(back.fans["a"].iter().map(|f| f.aio).collect::<Vec<_>>(), [true, false]);
         let odd = Layout::from_json(&json!({
             "gpu": "sideways",
             "gpuFans": 9,
