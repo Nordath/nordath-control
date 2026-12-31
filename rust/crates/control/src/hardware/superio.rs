@@ -1,12 +1,12 @@
 // Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
-//! The motherboard's Super I/O chip: its fan tachometers, its fan outputs and its temperatures. Three families are known: Nuvoton's NCT67xx (here), the
-//! embedded controllers of MSI's boards (`superio_ec.rs`) and ITE's IT86xx and IT87xx (`superio_ite.rs`). Everything is pure: the chip is reached through the
+//! The motherboard's Super I/O chip: its fan tachometers, its fan outputs and its temperatures. Four families are known: Nuvoton's NCT67xx (here), the
+//! embedded controllers of MSI's boards (`superio_ec.rs`), ITE's IT86xx and IT87xx (`superio_ite.rs`) and Fintek's F718xx (`superio_fintek.rs`). Everything is pure: the chip is reached through the
 //! [`Io`] trait, which the PawnIO driver implements on Windows and the tests implement with a made-up chip. The register numbers are those of the Linux
 //! `nct6775`, `nct6687d` and `it87` drivers and of LibreHardwareMonitor.
 //!
 //! A chip whose fans were never driven by Nordath Control on a real board is `tested() == false`: it is read, and driven only when the player allows it.
 
-use super::{superio_ec as ec, superio_ite as ite};
+use super::{superio_ec as ec, superio_fintek as fintek, superio_ite as ite};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -50,6 +50,7 @@ pub enum Chip {
     /// An embedded controller (MSI's boards, a few of ASRock's and Intel's).
     Ec(ec::Model),
     Ite(ite::Model),
+    Fintek(fintek::Model),
 }
 
 impl Chip {
@@ -98,6 +99,7 @@ impl Chip {
             Chip::Nct6701D => "NCT6701D",
             Chip::Ec(m) => m.name(),
             Chip::Ite(m) => m.name,
+            Chip::Fintek(m) => m.name,
         }
     }
 
@@ -145,7 +147,7 @@ impl Chip {
     fn can_lock(self) -> bool {
         !matches!(
             self,
-            Chip::Nct6106D | Chip::Nct6775F | Chip::Nct6776F | Chip::Nct6779D | Chip::Ec(_) | Chip::Ite(_)
+            Chip::Nct6106D | Chip::Nct6775F | Chip::Nct6776F | Chip::Nct6779D | Chip::Ec(_) | Chip::Ite(_) | Chip::Fintek(_)
         )
     }
 }
@@ -260,7 +262,7 @@ pub struct SuperIo {
     pub(super) turned: Mutex<u32>,
 }
 
-fn config_mode<T>(io: &mut dyn Io, port: u16, f: impl FnOnce(&mut dyn Io) -> Result<T, String>) -> Result<T, String> {
+pub(super) fn config_mode<T>(io: &mut dyn Io, port: u16, f: impl FnOnce(&mut dyn Io) -> Result<T, String>) -> Result<T, String> {
     io.port_out(port, ENTER_KEY)?;
     io.port_out(port, ENTER_KEY)?;
     let result = f(io);
@@ -335,6 +337,9 @@ impl SuperIo {
             }
             return Ok(Detected::Chip(Box::new(chip)));
         }
+        if let Some(chip) = fintek::detect(io, port, board)? {
+            return Ok(Detected::Chip(Box::new(chip)));
+        }
         if let Some(chip) = ite::detect(io, port, board, &mut seen)? {
             return Ok(Detected::Chip(Box::new(chip)));
         }
@@ -405,6 +410,7 @@ impl SuperIo {
         match self.chip {
             Chip::Ec(_) => return ec::fans(self, io),
             Chip::Ite(m) => return ite::fans(self, m, io),
+            Chip::Fintek(m) => return fintek::fans(self, m, io),
             _ => self.wake(io)?,
         }
         let (counted, driven) = self.chip.channels();
@@ -452,6 +458,7 @@ impl SuperIo {
         let (table, halves) = match self.chip {
             Chip::Ec(_) => return ec::temperatures(self, io),
             Chip::Ite(_) => return ite::temperatures(self, io),
+            Chip::Fintek(_) => return fintek::temperatures(self, io),
             // what their sensors are on is chosen by the board, and not said
             Chip::Nct6106D | Chip::Nct6775F | Chip::Nct6776F => return Ok(out),
             Chip::Nct6779D | Chip::Nct6791D | Chip::Nct6792D | Chip::Nct6793D | Chip::Nct6795D => (TEMPS_WHOLE, false),
@@ -473,7 +480,7 @@ impl SuperIo {
         let mut out = Vec::new();
         if matches!(
             self.chip,
-            Chip::Ec(_) | Chip::Ite(_) | Chip::Nct6106D | Chip::Nct6775F | Chip::Nct6776F
+            Chip::Ec(_) | Chip::Ite(_) | Chip::Fintek(_) | Chip::Nct6106D | Chip::Nct6775F | Chip::Nct6776F
         ) {
             return Ok(out);
         }
@@ -496,6 +503,7 @@ impl SuperIo {
         match self.chip {
             Chip::Ec(m) => m.can_drive(),
             Chip::Ite(m) => ite::can_drive(m),
+            Chip::Fintek(m) => fintek::can_drive(m),
             _ => true,
         }
     }
@@ -509,6 +517,7 @@ impl SuperIo {
         match self.chip {
             Chip::Ec(_) => return ec::set_fan(self, io, channel, percent),
             Chip::Ite(m) => return ite::set_fan(self, m, io, channel, percent),
+            Chip::Fintek(m) => return fintek::set_fan(self, m, io, channel, percent),
             _ => {}
         }
         if channel >= self.chip.channels().1 {
@@ -576,6 +585,7 @@ mod tests {
         Banked,
         Controller,
         Ite,
+        Fintek,
     }
 
     /// A chip on a board: its configuration space, its ports and its registers.
@@ -608,6 +618,7 @@ mod tests {
                 Kind::Banked => HashMap::from([(0x804F, 0x5C), (0x004F, 0xA3)]),
                 Kind::Controller => HashMap::from([(0x180, 0x80), (0xCF8, 0x40)]),
                 Kind::Ite => HashMap::from([(0x58, 0x90)]),
+                Kind::Fintek => HashMap::new(),
             };
             Fake {
                 kind,
@@ -679,7 +690,11 @@ mod tests {
     impl Io for Fake {
         fn port_in(&mut self, port: u16) -> Result<u8, String> {
             assert_eq!(port, self.base + 6, "only the data port is read");
-            let bank = if self.kind == Kind::Ite { 0 } else { self.bank as u16 };
+            let bank = if matches!(self.kind, Kind::Ite | Kind::Fintek) {
+                0
+            } else {
+                self.bank as u16
+            };
             if self.kind == Kind::Banked && self.config.get(&0x28).is_some_and(|l| l & 0x10 != 0) {
                 return Ok(0xFF);
             }
@@ -720,7 +735,11 @@ mod tests {
                 }
                 (_, 5) => self.index = value,
                 (_, 6) => {
-                    let bank = if self.kind == Kind::Ite { 0 } else { self.bank as u16 };
+                    let bank = if matches!(self.kind, Kind::Ite | Kind::Fintek) {
+                        0
+                    } else {
+                        self.bank as u16
+                    };
                     self.store((bank << 8) | self.index as u16, value);
                 }
                 _ => panic!("write to {port:#x}"),
@@ -839,6 +858,56 @@ mod tests {
         // Gigabyte's own controller drives that one
         assert!(!chip.can_drive() && chip.fans(&mut io).unwrap().iter().all(|f| !f.drivable));
         assert!(chip.set_fan(&mut io, 0, Some(50)).is_err() && io.writes.is_empty());
+    }
+
+    fn fintek(id: u16) -> Fake {
+        let mut io = Fake::at(Kind::Fintek, 0x4E, (id >> 8) as u8, id as u8);
+        io.config.extend([(0x23, 0x19), (0x24, 0x34)]);
+        io.regs.extend([
+            (0xA0, 0x03),
+            (0xA1, 0xE8),
+            (0xA3, 128),
+            (0xB0, 0x0F),
+            (0xB1, 0xFF),
+            (0x96, 0b01),
+            (0x9F, 0x8A),
+            (0x72, 45),
+            (0x74, 0x7F),
+        ]);
+        io
+    }
+
+    #[test]
+    fn a_fintek_chip_is_read_driven_and_given_back() {
+        let mut io = fintek(0x0541);
+        let chip = io.chip("");
+        assert_eq!((chip.chip.name(), io.config[&0x07], chip.tested()), ("F71882", 4, false));
+        let fans = chip.fans(&mut io).unwrap();
+        assert_eq!((fans.len(), fans[0].rpm, fans[0].percent), (4, Some(1500), Some(50)));
+        assert_eq!((fans[1].rpm, fans[2].rpm), (Some(0), None));
+        assert_eq!(chip.temperatures(&mut io).unwrap(), vec![("t1", "Sensor 1", 45.0)]);
+        assert!(io.writes.is_empty());
+        chip.set_fan(&mut io, 0, Some(100)).unwrap();
+        chip.set_fan(&mut io, 0, Some(40)).unwrap();
+        assert_eq!((io.reg(0x96), io.reg(0xA3), io.reg(0x9F)), (0b11, 102, 0x0A));
+        // the second fan is taken while the first is, and given back after it
+        chip.set_fan(&mut io, 1, Some(60)).unwrap();
+        assert_eq!(io.reg(0x96), 0b1111);
+        chip.give_back_all(&mut io);
+        assert_eq!((io.reg(0x96), io.reg(0xA3)), (0b01, 128));
+    }
+
+    #[test]
+    fn a_fintek_chip_that_is_only_read_or_of_another_maker_is_not_driven() {
+        let mut io = fintek(0x0601);
+        let chip = io.chip("");
+        assert!(!chip.can_drive() && chip.set_fan(&mut io, 0, Some(50)).is_err() && io.writes.is_empty());
+        let mut io = fintek(0x0541);
+        io.config.insert(0x23, 0x55);
+        assert!(io.find("").unwrap().is_none() && io.writes.is_empty());
+        let mut io = fintek(0x0541);
+        io.stuck.push(0xA3);
+        assert!(io.chip("").set_fan(&mut io, 0, Some(90)).is_err());
     }
 
     #[test]

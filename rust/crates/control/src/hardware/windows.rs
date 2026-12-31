@@ -12,6 +12,7 @@ use super::nvml::Nvml;
 use super::pawnio::{self, Board, Cpu, Dram};
 use super::sdk::AuraSdk;
 use super::superio::Role;
+use super::usb::{self, Gear, Hid};
 use super::{Effect, Fan, Hardware, Kind, Light, LightZone, Machine, Sensor, Zone};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,8 +21,8 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetSystemTimes;
 
-/// The Aura controller's HID handle as a [`Pipe`].
-struct HidPipe(hidapi::HidDevice);
+/// A HID device, with its path: hidapi has no way to ask for an input report on Windows, and that is done apart.
+struct HidPipe(hidapi::HidDevice, std::ffi::CString);
 
 impl Pipe for HidPipe {
     fn write(&mut self, packet: &[u8; 65]) -> Result<(), String> {
@@ -40,38 +41,175 @@ impl Pipe for HidPipe {
     }
 }
 
-/// Looks through the HID devices: opens the motherboard's Aura controller, and lists the lit devices that Nordath Control has no driver for.
-fn find_lights(skip_aura: bool) -> (Option<Aura>, Vec<String>) {
-    let mut notes = Vec::new();
-    let api = match hidapi::HidApi::new() {
-        Ok(api) => api,
-        Err(e) => return (None, vec![format!("The USB devices could not be listed: {e}")]),
-    };
-    let mut aura = None;
-    let mut seen: Vec<(u16, u16)> = Vec::new();
-    for info in api.device_list() {
-        let (vid, pid) = (info.vendor_id(), info.product_id());
-        if (vid, pid) == (aura::VID, aura::PID) {
-            if skip_aura || info.usage_page() != aura::USAGE_PAGE || info.usage() != aura::USAGE || aura.is_some() {
-                continue;
+impl Hid for HidPipe {
+    fn write(&mut self, report: &[u8]) -> Result<(), String> {
+        self.0.write(report).map(|_| ()).map_err(|e| e.to_string())
+    }
+    fn read(&mut self, timeout_ms: i32) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 256];
+        let n = self.0.read_timeout(&mut buf, timeout_ms).ok().filter(|n| *n > 0)?;
+        buf.truncate(n);
+        Some(buf)
+    }
+    fn set_feature(&mut self, report: &[u8]) -> Result<(), String> {
+        self.0.send_feature_report(report).map_err(|e| e.to_string())
+    }
+    fn feature(&mut self, id: u8, len: usize) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; len];
+        buf[0] = id;
+        let n = self.0.get_feature_report(&mut buf).map_err(|e| e.to_string())?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+    fn input(&mut self, id: u8, len: usize) -> Result<Vec<u8>, String> {
+        use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetInputReport;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileA, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
+        let mut buf = vec![0u8; len];
+        buf[0] = id;
+        unsafe {
+            let shared = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            let handle = CreateFileA(
+                self.1.as_ptr().cast(),
+                GENERIC_READ | GENERIC_WRITE,
+                shared,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle == INVALID_HANDLE_VALUE {
+                return Err("it could not be opened".into());
             }
-            match api
-                .open_path(info.path())
-                .map_err(|e| e.to_string())
-                .and_then(|d| Aura::open(Box::new(HidPipe(d))))
-            {
-                Ok(a) => aura = Some(a),
-                Err(e) => notes.push(format!("ASUS Aura LED controller found, but it could not be used: {e}")),
-            }
-        } else if matches!(vid, 0x1B1C | 0x1038 | 0x0B05) && !seen.contains(&(vid, pid)) {
-            // a lit device by a maker Nordath Control knows of: said once, with the name it gives itself
-            seen.push((vid, pid));
-            if let Some(name) = info.product_string().filter(|n| !n.trim().is_empty()) {
-                notes.push(format!("{name} ({vid:04X}:{pid:04X}): no driver for its lighting yet"));
+            let ok = HidD_GetInputReport(handle, buf.as_mut_ptr().cast(), len as u32);
+            CloseHandle(handle);
+            if ok == 0 {
+                return Err("it gave no report".into());
             }
         }
+        Ok(buf)
     }
-    (aura, notes)
+    fn descriptor(&mut self) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
+        let n = self.0.get_report_descriptor(&mut buf).map_err(|e| e.to_string())?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+}
+
+/// A controller on USB that was opened (see `usb/`).
+struct Rig {
+    /// `usb-1b1c-0c10`, with a number after it from the second of the same model on: stable between runs.
+    id: String,
+    name: String,
+    lit: bool,
+    fans: bool,
+    gear: Arc<Mutex<Box<dyn Gear>>>,
+    /// What the player last chose for its light.
+    light: Mutex<Light>,
+}
+
+/// What was found among the HID devices.
+#[derive(Default)]
+struct Found {
+    aura: Option<Aura>,
+    rigs: Vec<Rig>,
+    notes: Vec<String>,
+}
+
+/// Looks through the HID devices: opens the motherboard's Aura controller and the controllers of `usb/`, and lists the lit devices that Nordath Control has no
+/// driver for. A device that is not known is never opened.
+fn find_lights() -> Found {
+    let mut out = Found::default();
+    let api = match hidapi::HidApi::new() {
+        Ok(api) => api,
+        Err(e) => {
+            out.notes.push(format!("The USB devices could not be listed: {e}"));
+            return out;
+        }
+    };
+    let mut opened: Vec<(u16, u16)> = Vec::new();
+    // what could not be used, and why: said only when no other part of the same device could
+    let mut failed: Vec<((u16, u16), String)> = Vec::new();
+    // one device shows as many when it has several uses: each use of a known one is tried until one answers
+    let mut seen: Vec<(u16, u16, String, i32)> = Vec::new();
+    for info in api.device_list() {
+        let (vid, pid) = (info.vendor_id(), info.product_id());
+        let own_name = info
+            .product_string()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let serial = info.serial_number().unwrap_or("").to_string();
+        let open = || {
+            let device = api.open_path(info.path()).map_err(|e| e.to_string())?;
+            Ok::<_, String>(HidPipe(device, info.path().to_owned()))
+        };
+        if vid == aura::VID && aura::PIDS.contains(&pid) {
+            let right = info.usage_page() == aura::USAGE_PAGE && info.usage() == aura::USAGE;
+            // the older ones do not all say the same use; none is a keyboard's or a mouse's
+            if out.aura.is_some() || !(right || pid != aura::PIDS[0] && info.usage_page() >= 0xFF00) {
+                continue;
+            }
+            match open().and_then(|d| Aura::open(Box::new(d))) {
+                Ok(a) => {
+                    out.aura = Some(a);
+                    opened.push((vid, pid));
+                }
+                Err(e) => failed.push(((vid, pid), format!("ASUS Aura LED controller found, but it could not be used: {e}"))),
+            }
+        } else if let Some((model, name)) = usb::known(vid, pid, info.usage_page(), info.usage()) {
+            let key = (vid, pid, serial, info.interface_number());
+            if seen.contains(&key) {
+                continue;
+            }
+            let name = if model == usb::Model::Lamps && !own_name.is_empty() {
+                own_name
+            } else {
+                name.to_string()
+            };
+            match open().and_then(|d| usb::open(model, Box::new(d))) {
+                Ok(gear) => {
+                    let same = out
+                        .rigs
+                        .iter()
+                        .filter(|r| r.id.starts_with(&format!("usb-{vid:04x}-{pid:04x}")))
+                        .count();
+                    let nth = if same > 0 { format!("-{}", same + 1) } else { String::new() };
+                    crate::winapi::log(&format!("usb controller: {name} ({vid:04X}:{pid:04X}), {model:?}"));
+                    out.rigs.push(Rig {
+                        id: format!("usb-{vid:04x}-{pid:04x}{nth}"),
+                        name,
+                        lit: gear.lit(),
+                        fans: gear.has_fans(),
+                        gear: Arc::new(Mutex::new(gear)),
+                        light: Mutex::new(Light::default()),
+                    });
+                    seen.push(key);
+                    opened.push((vid, pid));
+                }
+                Err(e) => failed.push((
+                    (vid, pid),
+                    format!("{name} found ({vid:04X}:{pid:04X}), but it could not be used: {e}"),
+                )),
+            }
+        } else if matches!(vid, 0x1B1C | 0x1038 | 0x0B05) && !own_name.is_empty() {
+            // a lit device by a maker Nordath Control knows of: said once, with the name it gives itself
+            failed.push((
+                (vid, pid),
+                format!("{own_name} ({vid:04X}:{pid:04X}): no driver for its lighting yet"),
+            ));
+        }
+    }
+    let mut said: Vec<(u16, u16)> = Vec::new();
+    for (device, why) in failed {
+        if !opened.contains(&device) && !said.contains(&device) {
+            said.push(device);
+            out.notes.push(why);
+        }
+    }
+    out
 }
 
 /// True for the SDK's zones of the motherboard and its addressable headers.
@@ -147,6 +285,8 @@ pub struct System {
     /// ASUS's lighting SDK (motherboard, memory, ARGB headers), the first choice; the raw controller below is the way without it.
     sdk: Option<AuraSdk>,
     aura: Arc<Mutex<Option<Aura>>>,
+    /// The fan and lighting controllers on USB, whatever their maker.
+    rigs: Vec<Rig>,
     /// Stops the thread that draws "Starry night" on a light (the chips have no such effect with colours of our choosing), by the light's id.
     twinkle: Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>,
     /// The memory's lighting chips, found through the driver when Armoury Crate's SDK is not there to do it.
@@ -176,7 +316,7 @@ impl System {
             Err(e) => (None, Some(format!("ASUS lighting SDK: {e}"))),
         };
         // the board's own controller is driven directly (ASUS's SDK accepts colours for it that never show); the SDK is kept for the memory
-        let (aura, mut notes) = find_lights(false);
+        let Found { aura, rigs, mut notes } = find_lights();
         // an SDK that is simply not installed is not worth a line; one that is there and failed is
         notes.extend(sdk_note.filter(|n| !n.contains("is not there")));
         let gpu_rgb: Arc<Mutex<Option<nvapi::Card>>> = Arc::default();
@@ -232,6 +372,7 @@ impl System {
             extra: Mutex::new(Extra::new()),
             sdk,
             aura: Arc::new(Mutex::new(aura)),
+            rigs,
             twinkle: Mutex::new(Default::default()),
             aura_light: Mutex::new(Light::default()),
             notes,
@@ -287,6 +428,27 @@ impl System {
             Ok(c) => CpuState::Ready(c),
             Err(_) => CpuState::Unusable,
         };
+    }
+
+    /// The controller an id begins with, and what is left of the id.
+    fn rig<'a>(&self, id: &'a str) -> Option<(&Rig, &'a str)> {
+        // the longest first: the second of a model begins like the first
+        let mut rigs: Vec<&Rig> = self.rigs.iter().collect();
+        rigs.sort_by_key(|r| std::cmp::Reverse(r.id.len()));
+        rigs.into_iter().find_map(|r| Some((r, id.strip_prefix(&r.id)?)))
+    }
+
+    fn give_back_hubs(&self) {
+        for rig in self.rigs.iter().filter(|r| r.fans) {
+            let mut gear = rig.gear.lock().unwrap();
+            // every channel, whether its fan still answers or not
+            for channel in 0..8 {
+                let _ = gear.set_fan(channel, None);
+            }
+        }
+        for (adl, card) in self.adl.iter().flat_map(|a| a.cards.iter().map(move |c| (a, c))) {
+            let _ = adl.set_fan(card, None);
+        }
     }
 
     /// The Radeons are numbered after the NVIDIA cards.
@@ -504,9 +666,22 @@ impl Hardware for System {
                 pump: false,
                 rpm: read(Radeon::FanRpm).map(|v| v as u32),
                 percent: read(Radeon::FanPercent).map(|v| v.min(100.0) as u8),
-                controllable: false,
+                controllable: allowed && card.drivable(),
                 floor: 30,
             });
+        }
+        for rig in self.rigs.iter().filter(|r| r.fans) {
+            out.extend(rig.gear.lock().unwrap().fans().into_iter().map(|f| Fan {
+                id: format!("{}-fan{}", rig.id, f.channel + 1),
+                name: format!("{} fan {}", rig.name, f.channel + 1),
+                zone: Zone::Case,
+                pump: false,
+                rpm: f.rpm,
+                percent: f.percent,
+                controllable: allowed,
+                // the hub does not say what is on it
+                floor: Role::Unknown.floor(),
+            }));
         }
         let Some(nvml) = &self.nvml else { return out };
         out.extend(nvml.gpus.iter().map(|gpu| Fan {
@@ -540,12 +715,34 @@ impl Hardware for System {
             }
             return b.set_fan(channel, percent);
         }
-        let nvml = self.nvml.as_ref().ok_or("No graphics card to drive.")?;
+        let allowed = self.allowed.load(Ordering::SeqCst);
+        if let Some((rig, rest)) = self.rig(id) {
+            if percent.is_some() && !allowed {
+                return Err(format!("Driving the fans of the {} was not allowed.", rig.name));
+            }
+            let n = rest
+                .strip_prefix("-fan")
+                .and_then(|n| n.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1));
+            return rig
+                .gear
+                .lock()
+                .unwrap()
+                .set_fan(n.ok_or_else(|| format!("No fan called {id}."))?, percent);
+        }
         let index = id
             .strip_prefix("gpu")
             .and_then(|s| s.strip_suffix("-fan"))
             .and_then(|s| s.parse::<u32>().ok())
             .ok_or_else(|| format!("No fan called {id}."))?;
+        let radeon = (index as usize).checked_sub(self.radeon_index(0));
+        if let Some((adl, card)) = radeon.and_then(|n| self.adl.as_ref().and_then(|a| Some((a, a.cards.get(n)?)))) {
+            if percent.is_some() && !allowed {
+                return Err(format!("Driving the fans of the {} was not allowed.", card.name));
+            }
+            return adl.set_fan(card, percent);
+        }
+        let nvml = self.nvml.as_ref().ok_or("No graphics card to drive.")?;
         match percent {
             Some(p) => nvml.set_fans(index, p),
             None => nvml.reset_fans(index),
@@ -573,6 +770,14 @@ impl Hardware for System {
                 name: "Graphics card".into(),
                 device: "Graphics card".into(),
                 light: *self.gpu_light.lock().unwrap(),
+            });
+        }
+        for rig in self.rigs.iter().filter(|r| r.lit) {
+            zones.push(LightZone {
+                id: rig.id.clone(),
+                name: rig.name.clone(),
+                device: rig.name.clone(),
+                light: *rig.light.lock().unwrap(),
             });
         }
         let ram = self.ram.lock().unwrap();
@@ -613,6 +818,34 @@ impl Hardware for System {
                     while !stop.load(Ordering::SeqCst) {
                         let _ = dram.frame(index, &light, started.elapsed().as_secs_f32());
                         std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
+            }
+            return Ok(());
+        }
+        if let Some((rig, "")) = self.rig(id).filter(|(r, _)| r.lit) {
+            *rig.light.lock().unwrap() = light;
+            let (drawn, pace) = {
+                let mut gear = rig.gear.lock().unwrap();
+                gear.light(&light)?;
+                (gear.drawn(light.effect), gear.pace())
+            };
+            if drawn {
+                let stop = Arc::new(AtomicBool::new(false));
+                self.twinkle.lock().unwrap().insert(id.to_string(), stop.clone());
+                let gear = rig.gear.clone();
+                std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    loop {
+                        {
+                            let mut gear = gear.lock().unwrap();
+                            // asked with the device in hand: a picture must not land after the light that replaced it
+                            if stop.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let _ = gear.frame(&light, started.elapsed().as_secs_f32());
+                        }
+                        std::thread::sleep(pace);
                     }
                 });
             }
@@ -685,6 +918,15 @@ impl Hardware for System {
                 .and_then(|n| n.gpus.first().map(|g| n.fans(g.index)))
                 .filter(|n| *n > 0)
                 .map(|n| n.min(3) as u8),
+            hubs: (self.rigs.iter().filter(|r| r.fans).map(|r| r.name.clone()))
+                .chain(
+                    self.adl
+                        .iter()
+                        .flat_map(|a| &a.cards)
+                        .filter(|c| c.drivable())
+                        .map(|c| c.name.clone()),
+                )
+                .collect(),
             ..Machine::default()
         };
         match &*self.board.lock().unwrap() {
@@ -703,6 +945,7 @@ impl Hardware for System {
             if let BoardState::Ready(chips) = &*self.board.lock().unwrap() {
                 chips.iter().filter(|b| !b.tested()).for_each(Board::give_back_all);
             }
+            self.give_back_hubs();
         }
     }
 
@@ -743,8 +986,12 @@ impl Hardware for System {
         if let BoardState::Ready(chips) = &*self.board.lock().unwrap() {
             chips.iter().for_each(Board::give_back_all);
         }
+        self.give_back_hubs();
         for (_, stop) in self.twinkle.lock().unwrap().drain() {
             stop.store(true, Ordering::SeqCst);
+        }
+        for rig in self.rigs.iter().filter(|r| r.lit) {
+            rig.gear.lock().unwrap().release_light();
         }
         if let Some(sdk) = &self.sdk {
             sdk.release();

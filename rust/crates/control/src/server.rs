@@ -273,7 +273,7 @@ pub fn state_json(app: &App) -> Value {
         "lights": lights,
         "notes": snap.notes,
         "driver": driver_json(&snap.driver),
-        "board": {"chips": snap.machine.chips, "untested": snap.machine.untested, "allowed": app.hub.drives_untested(), "note": snap.machine.board_note},
+        "board": {"chips": snap.machine.chips, "untested": snap.machine.untested, "hubs": snap.machine.hubs, "allowed": app.hub.drives_untested(), "note": snap.machine.board_note},
         "gpuFans": snap.machine.gpu_fans,
         "usb": app.core.json(),
         "mcp": {"enabled": app.mcp.enabled(), "key": app.mcp.key()},

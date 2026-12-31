@@ -330,7 +330,7 @@ function section(title, rows) {
 function fanActions(f) {
   const can = f.controllable;
   const why = 'This fan can be read but not driven.';
-  const box = h('div', { class: 'actions' }, h('button', { class: 'btn small', disabled: !can && !(state.board.untested && f.zone !== 'gpu'), title: can ? '' : why, onclick: () => openFan(f.id) }, icon('tune'), 'Settings'));
+  const box = h('div', { class: 'actions' }, h('button', { class: 'btn small', disabled: !can && !((state.board.untested || state.board.hubs.length) && f.zone !== 'gpu'), title: can ? '' : why, onclick: () => openFan(f.id) }, icon('tune'), 'Settings'));
   if (f.zone !== 'cooler' && !f.pump) {
     const b = h('button', { class: 'btn small', disabled: !can, title: can ? 'Runs this fan at full speed for a few seconds' : why, onclick: async () => {
       b.disabled = true;
@@ -902,16 +902,19 @@ function driverCard() {
 // the motherboard's chip: why its fans are not there, or the question to answer before a chip that was never tried is driven
 function boardCard() {
   const b = state.board;
-  if (b.note) return h('div', { class: 'card' }, h('div', { class: 'name' }, 'Motherboard fans'), h('p', null, b.note));
-  if (!b.untested) return null;
+  const note = b.note ? h('div', { class: 'card' }, h('div', { class: 'name' }, 'Motherboard fans'), h('p', null, b.note)) : null;
+  // what was never tried: the motherboard's chip, the controllers on USB, or both
+  const untried = [...(b.untested ? b.chips : []), ...b.hubs];
+  if (!untried.length) return note;
   const allow = (on) => api('/api/fans/allow', { allow: on });
-  return h('div', { class: 'card' }, h('div', { class: 'name' }, `Motherboard chip ${b.chips.join(' and ')}`),
+  const ask = h('div', { class: 'card' }, h('div', { class: 'name' }, `Fans of the ${untried.join(' and the ')}`),
     h('p', null, b.allowed
-      ? 'Nordath Control drives the fans of this chip, on your word. If a fan does not do what you ask, give them back to the motherboard.'
-      : 'Its fans are read. Nordath Control knows how to drive them, but was never tried on a motherboard with this chip. If you let it, watch the speeds of the first minutes. If a pump is on one of the headers, say so in its Settings first.'),
+      ? 'Nordath Control drives these fans, on your word. If one does not do what you ask, give them back.'
+      : 'Its fans are read. Nordath Control knows how to drive them, but was never tried on a real one. If you let it, watch the speeds of the first minutes. If a pump is on one of the headers, say so in its Settings first.' + (b.hubs.length ? ' A USB controller without a mode of its own is left at 60% or more when Nordath Control ends.' : '')),
     h('div', { class: 'field' }, b.allowed
-      ? h('button', { class: 'btn', onclick: () => allow(false) }, 'Give them back to the motherboard')
+      ? h('button', { class: 'btn', onclick: () => allow(false) }, 'Give them back')
       : h('button', { class: 'btn primary', onclick: () => allow(true) }, 'Let it drive these fans')));
+  return note ? h('div', null, note, ask) : ask;
 }
 
 // ---------- fans

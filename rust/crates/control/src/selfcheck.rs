@@ -110,8 +110,8 @@ pub fn run(snap: &Snapshot, facts: &Facts) -> Vec<Check> {
             Status::Warn,
             match &snap.machine.board_note {
                 Some(why) => why,
-                None if snap.machine.untested => {
-                    "They are read. Driving them waits for your word on the Fans page: Nordath Control was never tried on this motherboard's chip."
+                None if snap.machine.untested || !snap.machine.hubs.is_empty() => {
+                    "They are read. Driving them waits for your word on the Fans page: Nordath Control was never tried on this chip."
                 }
                 None => "None can be driven yet (the driver, and a chip Nordath Control knows, are needed).",
             },

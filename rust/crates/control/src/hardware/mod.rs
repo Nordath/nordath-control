@@ -7,6 +7,7 @@
 mod adl;
 pub mod amd;
 pub mod aura;
+pub mod blackwell;
 pub mod demo;
 pub mod driver;
 pub mod effects;
@@ -26,7 +27,9 @@ mod sdk;
 pub mod smart;
 pub mod superio;
 mod superio_ec;
+mod superio_fintek;
 mod superio_ite;
+pub mod usb;
 #[cfg(windows)]
 mod windows;
 
@@ -218,6 +221,8 @@ pub struct Machine {
     pub chips: Vec<String>,
     /// One of them could be driven, but Nordath Control was never tried on a board with it.
     pub untested: bool,
+    /// The fan controllers on USB, none of which was ever tried: their fans are driven only when the player allows it, like those of an untried chip.
+    pub hubs: Vec<String>,
     /// Why the motherboard's fans are not there, when they are not.
     pub board_note: Option<String>,
     /// How many fans the graphics card says it has.

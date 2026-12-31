@@ -8,7 +8,8 @@
 use super::Effect;
 
 pub const VID: u16 = 0x0B05;
-pub const PID: u16 = 0x19AF;
+/// The controllers of the boards, the newest one first (checked on `19AF`; the others speak the same way).
+pub const PIDS: [u16; 5] = [0x19AF, 0x18F3, 0x1939, 0x1AA6, 0x1BED];
 /// The controller's HID usage page and usage.
 pub const USAGE_PAGE: u16 = 0xFF72;
 pub const USAGE: u16 = 0x00A1;
@@ -50,7 +51,7 @@ fn packet(bytes: &[u8]) -> [u8; 65] {
 }
 
 /// The wire byte of an effect (the names are OpenRGB's: flashing, spectrum cycle, rainbow, random flicker).
-fn mode(effect: Effect) -> u8 {
+pub(super) fn mode(effect: Effect) -> u8 {
     match effect {
         Effect::Off => 0,
         Effect::Static => 1,
@@ -90,6 +91,15 @@ impl Aura {
                 Some(a) if a[1] == SELECT_CHANNEL_INFO && a[2] == channel && a[3] != 0 => channels.push(channel),
                 _ => break,
             }
+        }
+        if channels.is_empty() {
+            // the older ones do not say: their headers and the board's own LEDs are where OpenRGB found them
+            let headers = argb_headers.min(MAX_CHANNELS as usize - 1) as u8;
+            channels = if firmware.starts_with("AULA3-AR32") {
+                (0..headers + (board_leds > 0) as u8).collect()
+            } else {
+                ((board_leds == 0) as u8..=headers).collect()
+            };
         }
         if channels.is_empty() {
             return Err("The Aura controller reports no lighting channel.".into());

@@ -1,7 +1,8 @@
 // Copyright (C) 2026 the Nordath Control contributors (AUTHORS.md). SPDX-License-Identifier: GPL-3.0-only
 //! NVIDIA's NVAPI (`nvapi64.dll`, installed with the graphics driver), loaded by hand, for one thing: the I2C bus of the card, where Gigabyte's lighting
-//! chip is (see `fusion.rs`). The function ids and the layout of the transfer are the ones OpenRGB uses.
+//! chip is (see `fusion.rs`, and `blackwell.rs` for the RTX 50). The function ids and the layout of the transfer are the ones OpenRGB uses.
 
+use super::blackwell::{self, Blackwell};
 use super::fusion::{self, Fusion, I2c};
 use super::Light;
 use std::ffi::c_void;
@@ -85,10 +86,15 @@ impl I2c for Nvapi {
     }
 }
 
+enum Chip {
+    Fusion(Fusion),
+    Blackwell(Blackwell),
+}
+
 /// A Gigabyte card whose lighting chip answered.
 pub struct Card {
     bus: Nvapi,
-    fusion: Fusion,
+    chip: Chip,
     pub name: String,
 }
 
@@ -150,6 +156,21 @@ impl Card {
                     sub & 0xFFFF,
                     sub >> 16
                 ));
+                // an RTX 50 of the list has the newer chip, always on port 1; its first question is only for a card that is known to have it
+                if let Some(layout) = blackwell::layout((device >> 16) as u16, (sub >> 16) as u16) {
+                    (bus.port, bus.speed) = (1, 0);
+                    match Blackwell::open(&mut bus, layout) {
+                        Ok(chip) => {
+                            return Ok(Some(Card {
+                                bus,
+                                chip: Chip::Blackwell(chip),
+                                name: format!("{:04X}:{:04X}, {layout:?}", device >> 16, sub >> 16),
+                            }))
+                        }
+                        Err(e) => crate::winapi::log(&format!("graphics card lighting: {e}")),
+                    }
+                    continue;
+                }
                 // a port is only given the probe once something there has answered a plain read at the chip's address
                 for (port, speed) in [1u8, 2, 3, 4, 5, 6, 7, 8, 0].into_iter().flat_map(|p| [3u32, 4, 0].map(|s| (p, s))) {
                     (bus.port, bus.speed) = (port, speed);
@@ -170,7 +191,7 @@ impl Card {
                     if probed.is_ok() {
                         return Ok(Some(Card {
                             bus,
-                            fusion: Fusion::default(),
+                            chip: Chip::Fusion(Fusion::default()),
                             name: format!("{:04X}:{:04X}, port {port}, speed {speed}", device >> 16, sub >> 16),
                         }));
                     }
@@ -181,10 +202,16 @@ impl Card {
     }
 
     pub fn set(&mut self, light: &Light) -> Result<(), String> {
-        self.fusion.set(&mut self.bus, light)
+        match &mut self.chip {
+            Chip::Fusion(c) => c.set(&mut self.bus, light),
+            Chip::Blackwell(c) => c.set(&mut self.bus, light),
+        }
     }
 
     pub fn frame(&mut self, light: &Light, seconds: f32) -> Result<(), String> {
-        self.fusion.frame(&mut self.bus, light, seconds)
+        match &mut self.chip {
+            Chip::Fusion(c) => c.frame(&mut self.bus, light, seconds),
+            Chip::Blackwell(c) => c.frame(&mut self.bus, light, seconds),
+        }
     }
 }

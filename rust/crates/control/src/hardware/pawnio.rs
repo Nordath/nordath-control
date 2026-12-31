@@ -15,6 +15,7 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForS
 
 const LPC_IO: &[u8] = include_bytes!("../../assets/pawnio/LpcIO.bin");
 const SMBUS_PIIX4: &[u8] = include_bytes!("../../assets/pawnio/SmbusPIIX4.bin");
+const SMBUS_I801: &[u8] = include_bytes!("../../assets/pawnio/SmbusI801.bin");
 const AMD_FAMILY_17: &[u8] = include_bytes!("../../assets/pawnio/AMDFamily17.bin");
 
 fn wide(s: &str) -> Vec<u16> {
@@ -282,12 +283,13 @@ impl Board {
     }
 }
 
-/// The memory's lighting, through the `SmbusPIIX4` module (the chipset's SMBus controller on AMD boards): the sticks that have an Aura lighting chip.
+/// The memory's lighting, through the module of the chipset's SMBus controller (`SmbusPIIX4` on AMD boards, `SmbusI801` on Intel's): the sticks that have an
+/// Aura lighting chip.
 pub struct Dram {
     module: Module,
     bus: IsaBus,
-    /// The chipset's SMBus port the memory is on.
-    port: u64,
+    /// The chipset's SMBus port the memory is on; Intel's controller has only one, and nothing to choose.
+    port: Option<u64>,
     pub sticks: Vec<Stick>,
 }
 
@@ -296,9 +298,9 @@ unsafe impl Send for Dram {}
 unsafe impl Sync for Dram {}
 
 /// One transfer at a time, over the module.
-struct Piix4<'a>(&'a Module);
+struct Chipset<'a>(&'a Module);
 
-impl Smbus for Piix4<'_> {
+impl Smbus for Chipset<'_> {
     fn read_byte(&mut self, addr: u8) -> Result<u8, String> {
         Ok(self.0.call("ioctl_smbus_xfer", &[addr as u64, 1, 0, 1], 1)?[0] as u8)
     }
@@ -317,21 +319,31 @@ impl Smbus for Piix4<'_> {
     }
 }
 
+/// Does something on a port of the controller, then gives back the port other programs expect.
+fn on_port<T>(module: &Module, port: Option<u64>, f: impl FnOnce(&mut Chipset) -> Result<T, String>) -> Result<T, String> {
+    let Some(port) = port else { return f(&mut Chipset(module)) };
+    let old = module.call("ioctl_piix4_port_sel", &[port], 1)?[0];
+    let result = f(&mut Chipset(module));
+    let _ = module.call("ioctl_piix4_port_sel", &[old], 1);
+    result
+}
+
 impl Dram {
     /// Looks for lit memory on the chipset's SMBus. `Ok(None)` when there is none.
     pub fn open() -> Result<Option<Dram>, String> {
         let dir = install_dir().ok_or("PawnIO is not installed")?;
-        let module = Module::open(&dir, SMBUS_PIIX4)?;
+        // a module refuses to load on the other maker's chipset
+        let (module, ports) = match Module::open(&dir, SMBUS_PIIX4) {
+            Ok(m) => (m, &[Some(0u64), Some(1)][..]),
+            Err(amd) => (
+                Module::open(&dir, SMBUS_I801).map_err(|intel| format!("{amd}; {intel}"))?,
+                &[None][..],
+            ),
+        };
         // the lock that ASUS's own software takes too
         let bus = IsaBus::named("Global\\Access_SMBUS.HTP.Method");
-        for port in [0u64, 1] {
-            let sticks = bus.with(|| {
-                let old = module.call("ioctl_piix4_port_sel", &[port], 1)?[0];
-                let found = ene::discover(&mut Piix4(&module));
-                // the port other programs expect is given back
-                let _ = module.call("ioctl_piix4_port_sel", &[old], 1);
-                Ok(found)
-            })?;
+        for &port in ports {
+            let sticks = bus.with(|| on_port(&module, port, |bus| Ok(ene::discover(bus))))?;
             if !sticks.is_empty() {
                 return Ok(Some(Dram { module, bus, port, sticks }));
             }
@@ -339,13 +351,8 @@ impl Dram {
         Ok(None)
     }
 
-    fn run<T>(&self, f: impl FnOnce(&mut Piix4) -> Result<T, String>) -> Result<T, String> {
-        self.bus.with(|| {
-            let old = self.module.call("ioctl_piix4_port_sel", &[self.port], 1)?[0];
-            let result = f(&mut Piix4(&self.module));
-            let _ = self.module.call("ioctl_piix4_port_sel", &[old], 1);
-            result
-        })
+    fn run<T>(&self, f: impl FnOnce(&mut Chipset) -> Result<T, String>) -> Result<T, String> {
+        self.bus.with(|| on_port(&self.module, self.port, f))
     }
 
     pub fn set(&self, index: usize, light: &super::Light) -> Result<(), String> {
