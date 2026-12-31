@@ -1,0 +1,42 @@
+{
+ "Status": "SUCCESS",
+ "Result": {
+  "Obj": [
+   {
+    "Name": "BIOS",
+    "Files": [
+     {
+      "Title": "",
+      "Version": "2604",
+      "ReleaseDate": "2026/11/26",
+      "FileSize": "17.79 MB",
+      "sha256": "5D3F4E5AD8DAE7F10CEC13AC218031EEBA076642BC8089929D806F35F4C138E9",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/BIOS/ProArt-X870E-CREATOR-WIFI-ASUS-2604.ZIP?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "",
+      "Version": "2503",
+      "ReleaseDate": "2026/09/22",
+      "FileSize": "17.75 MB",
+      "sha256": "FC7211637882A09CCF01059D4EE1681C0A9876E2AFF58D57949D903664012D9D",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/BIOS/ProArt-X870E-CREATOR-WIFI-ASUS-2503.ZIP?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "",
+      "Version": "2402",
+      "ReleaseDate": "2026/07/15",
+      "FileSize": "17.74 MB",
+      "sha256": "65261EBB6DB189E50116B895AB159B44AC0AF399167E5DADC4E53ABB22109A00",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/BIOS/ProArt-X870E-CREATOR-WIFI-ASUS-2402.ZIP?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

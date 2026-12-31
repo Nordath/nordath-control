@@ -1,0 +1,297 @@
+{
+ "Status": "SUCCESS",
+ "Result": {
+  "Obj": [
+   {
+    "Name": "LAN",
+    "Files": [
+     {
+      "Title": "Marvell LAN Driver V3.1.11.0 for Windows 11 64-bit.(WHQL)",
+      "Version": "3.1.11.0",
+      "ReleaseDate": "2026/05/14",
+      "FileSize": "2.46 MB",
+      "sha256": "48D75DC0171A0F8DED30BA32959183214BF272A92B861A6B02F9814D0601297F",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/04LAN/DRV_LAN_Marvell_TP_TSD_W11_64_V31110_20260514B.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "Intel  I226 LAN driver V2.1.5.10 for Windows 11 64-bit.",
+      "Version": "2.1.5.10",
+      "ReleaseDate": "2026/03/31",
+      "FileSize": "5.22 MB",
+      "sha256": "8B1FD01959C6D15E872952C39F927207C23AA7EE4FB5E3A945289F372DE3F614",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/04LAN/DRV_LAN_Intel_I226_Cx_TP_W11_64_V21510_20260330R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "Intel I226 LAN driver V2.1.5.3 for Windows 11.",
+      "Version": "2.1.5.3",
+      "ReleaseDate": "2025/07/16",
+      "FileSize": "5.22 MB",
+      "sha256": "8A2BC472D85562BD8DED2BAF9EF9B391E80A449D5CC0D8EBA0F582BAFE63310D",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/04LAN/DRV_LAN_Intel_I226_Cx_TP_W11_64_V2153_20250416R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "Intel I226 NDIS driver V1.1.4.45 for Windows10 and Windows 11",
+      "Version": "1.1.4.45",
+      "ReleaseDate": "2025/07/16",
+      "FileSize": "2.53 MB",
+      "sha256": "942FCC9482229B9B4EBB7E5DA3A04739334DF8C1FFEFEF256952B1B2CEDC1719",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/04LAN/DRV_LAN_Intel_I226_UWD_TP_W10_64_V11445_20250416R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "Marvell LAN Driver V3.1.10.0 for Windows 11 64-bit.(WHQL)",
+      "Version": "3.1.10.0",
+      "ReleaseDate": "2024/12/03",
+      "FileSize": "2.46 MB",
+      "sha256": "",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/04LAN/DRV_LAN_Marvell_TP_TSD_W11_64_V31100_20241203B.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   },
+   {
+    "Name": "Wireless",
+    "Files": [
+     {
+      "Title": "MTK WiFi Driver V5.7.0.6054 for Windows 11 64-bit.",
+      "Version": "5.7.0.6054",
+      "ReleaseDate": "2026/07/16",
+      "FileSize": "23.56 MB",
+      "sha256": "F421E3E6EA7FA335EBB3FB70D76F550709FE2F8BD52633D518E4B42BFA0219CB",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/08WIRELESS/DRV_WiFi_MTK_MT7925_27_TP_W11_64_V5706054_20260706R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "QCA WiFi Driver V3.1.0.1571 for Windows 11 64-bit.",
+      "Version": "3.1.0.1571",
+      "ReleaseDate": "2026/05/25",
+      "FileSize": "7.43 MB",
+      "sha256": "3C7DE630730338EB420EDD500739ECB25274642533000A8A48FB7C94FB86C97A",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/08WIRELESS/DRV_WiFi_QCA_NCM865_TP_W11_64_V3101571_20260525R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "MTK WiFi Driver V5.7.0.5659 for Windows 11 64-bit.",
+      "Version": "5.7.0.5659",
+      "ReleaseDate": "2026/04/20",
+      "FileSize": "23.54 MB",
+      "sha256": "4E2AB1F7FBF37B0AA87BB78B65B1D6C845A8445FE921E76CBBD6DE8DAF1D453B",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/08WIRELESS/DRV_WiFi_MTK_MT7925_27_TP_W11_64_V5705659_20260417R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "MTK WiFi Driver V5.6.0.3998 for Windows 11 64-bit.",
+      "Version": "5.6.0.3998",
+      "ReleaseDate": "2025/07/09",
+      "FileSize": "23.2 MB",
+      "sha256": "B377FFFA28208BB1671A0EB219C84C62FBA4CD6F92161B74E4B0909476307CC8",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/08WIRELESS/DRV_WiFi_MTK_MT7925_MT7927_TP_W11_64_V5603998_20250709R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "QCA WiFi Driver V3.1.0.1453 for Windows 11 64-bit.",
+      "Version": "3.1.0.1453",
+      "ReleaseDate": "2025/05/13",
+      "FileSize": "7.41 MB",
+      "sha256": "DA60F1850027C0E695CD3B35AB093D019E70A7D3B249CB13E64F59777D6E15E3",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/08WIRELESS/DRV_WiFi_QCA_NCM865_TP_W11_64_V3101453_20250513R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   },
+   {
+    "Name": "Chipset",
+    "Files": [
+     {
+      "Title": "AMD Chipset Driver V8.09.10.2141 for Windows 10 64-bit, Windows 11 64-bit.(WHQL)",
+      "Version": "8.09.10.2141",
+      "ReleaseDate": "2026/10/19",
+      "FileSize": "79.6 MB",
+      "sha256": "55D583D75EBE341BD53E2B6990C221A2D90B656C64E4740B37E455FC6ADF511C",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/03CHIPSET/DRV_Chipset_AMD_AM5_TP_TSD_W11_64_V809102141_20261015R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "AMD Chipset Driver V8.03.25.247 for Windows 10 64-bit, Windows 11 64-bit.(WHQL)",
+      "Version": "8.03.25.247",
+      "ReleaseDate": "2026/04/15",
+      "FileSize": "78.25 MB",
+      "sha256": "62581D678C9B347A0C7AEF694ED7FB3662D80D5F50CA0F19080E6AAD7992F281",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/03CHIPSET/DRV_Chipset_AMD_AM5_TP_TSD_W11_64_V80325247_20260415B.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "AMD Chipset Driver V7.09.23.2230 for Windows 10 64-bit, Windows 11 64-bit.(WHQL)",
+      "Version": "7.09.23.2230",
+      "ReleaseDate": "2025/11/20",
+      "FileSize": "77.83 MB",
+      "sha256": "7370369E4CBDD2B96E05D10B44802CFB2C0AC864A6646039C982181717ADACD2",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/03CHIPSET/DRV_Chipset_AMD_AM5_TP_TSD_W11_64_V709232230_20251120R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "AMD Chipset Driver V7.06.24.2226 for Windows 10 64-bit, Windows 11 64-bit.(WHQL)",
+      "Version": "7.06.24.2226",
+      "ReleaseDate": "2025/08/21",
+      "FileSize": "77.41 MB",
+      "sha256": "A5AD8F298E8BF088AE70839A754F79CDB36EF4800E839E035539C66A668929D8",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/03CHIPSET/DRV_Chipset_AMD_AM5_TP_TSD_W11_64_V706242226_20250815B.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "AMD Chipset driver v7.01.08.129 for Windows10, Windows11 64-bit.",
+      "Version": "7.01.08.129",
+      "ReleaseDate": "2025/01/13",
+      "FileSize": "64.32 MB",
+      "sha256": "931B3E8F5708102E5415E946604DF1131E878964D98966FB2BC111E38460145E",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/03CHIPSET/DRV_Chipset_AMD_AM5_TP_W11_64_V70108129_20250113B.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   },
+   {
+    "Name": "Audio",
+    "Files": [
+     {
+      "Title": "Realtek Audio Driver V6.0.9888.1 for Windows 11 64-bit.(WHQL)",
+      "Version": "6.0.9888.1",
+      "ReleaseDate": "2026/05/13",
+      "FileSize": "308.52 MB",
+      "sha256": "8F05F75A8447D5E557BEA22F90D0FF8F2F8AE7AAC2BFB9624B4BFC4F48E2270A",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/01AUDIO/DRV_Audio_RTK_UWD_RTK_TP_W11_64_V6098881_20260206R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "Realtek Audio Driver V6.0.9679.1 for Windows 10 64-bit, Windows 11 64-bit.(WHQL)",
+      "Version": "6.0.9679.1",
+      "ReleaseDate": "2024/09/09",
+      "FileSize": "0 KB",
+      "sha256": "",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/SocketAM5/M3967/Realtek_Audio_Driver_V6.0.9679.1_WIN11_64-bit.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   },
+   {
+    "Name": "USB",
+    "Files": [
+     {
+      "Title": "ITE UCM DRIVER V2.3.8.21 for Windows 10/11 64-bit.",
+      "Version": "2.3.8.21",
+      "ReleaseDate": "2026/07/16",
+      "FileSize": "2.27 MB",
+      "sha256": "C1EECE9B474575CB9209727218F1D56BC698A4AF10615F33ADE3AE0EA6C6090F",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/06USB/DRV_UCM_ITE885X_TP_W11_64_V23821_20260716R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "REALTEK UCM Driver V10.0.28000.118 for Windows 10/11 64-bit.",
+      "Version": "10.0.28000.118",
+      "ReleaseDate": "2026/07/16",
+      "FileSize": "2.27 MB",
+      "sha256": "740DD017EB154C2B70D26EE61C19CE84C1FF319EBF62A7B18504DC08B120BF7B",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/06USB/DRV_UCM_Realtek_TP_W11_64_V10028000118_20260716R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "ITE USB Connector Client Device Driver V1.3.8.21 for Windows 11 64-bit.(WHQL)",
+      "Version": "1.3.8.21",
+      "ReleaseDate": "2026/05/25",
+      "FileSize": "6.62 MB",
+      "sha256": "D0A43503D0142DC69AA8C256A4B262C5F40F360A66FC4CA1EC9CDCD7B037AD7E",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/06USB/DRV_UCM_ITE_USB4_TP_TSD_W11_64_V13821_20260525R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "ITE USB Connector Client Device Driver V1.3.8.17 for Windows 11 64-bit.(WHQL)",
+      "Version": "1.3.8.17",
+      "ReleaseDate": "2024/09/09",
+      "FileSize": "6.87 MB",
+      "sha256": "",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/SocketAM5/M3967/ITE_USB_Connector_Client_Device_Driver_V1.3.8.17_WIN11_64-bit.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   },
+   {
+    "Name": "Bluetooth",
+    "Files": [
+     {
+      "Title": "MTK Bluetooth Driver V1.1147.0.610 for Windows 11 64-bit.",
+      "Version": "1.1147.0.610",
+      "ReleaseDate": "2026/07/16",
+      "FileSize": "6.81 MB",
+      "sha256": "FC088966F2357AF65F16F48178E047FA553ED5EABAD34BCF0C7AB4CE2033435A",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/02BT/DRV_Bluetooth_MTK_MT7925_27_TP_W11_64_V111470610_20260706R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "QCA Bluetooth Driver V3.1.0.1571 for Windows 11 64-bit.",
+      "Version": "3.1.0.1571",
+      "ReleaseDate": "2026/05/25",
+      "FileSize": "2.6 MB",
+      "sha256": "85B119A920B2C3C64C7FA6EC771F24C9149F171B2A2948119EAD577EA2C242EF",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/02BT/DRV_Bluetooth_QCA_NCM865_TP_W11_64_V3101571_20260525R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "MTK Bluetooth Driver V1.1146.0.576 for Windows 11 64-bit.",
+      "Version": "1.1146.0.576",
+      "ReleaseDate": "2026/04/20",
+      "FileSize": "6.82 MB",
+      "sha256": "7F59CDB1BA6AA947270C7AD579BCC8D4863FFA07B875D4126FF50C0EE3645D42",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/02BT/DRV_Bluetooth_MTK_MT7925_27_TP_W11_64_V111460576_20260417R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "MTK Bluetooth Driver V1.1043.0.542 for Windows 11 64-bit.",
+      "Version": "1.1043.0.542",
+      "ReleaseDate": "2025/07/09",
+      "FileSize": "6.55 MB",
+      "sha256": "F8E1398B2DD98DDEFFA4EDE82B553054519243E668FCB37AB0252929BF662194",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/02BT/DRV_Bluetooth_MTK_MT7925_27_TP_W11_64_V110430542_20250709R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     },
+     {
+      "Title": "QCA Bluetooth Driver V3.1.0.1453 for Windows 11 64-bit.",
+      "Version": "3.1.0.1453",
+      "ReleaseDate": "2025/05/13",
+      "FileSize": "2.6 MB",
+      "sha256": "004934F2D6497F07A5296BBE20559BC6AEAD1B5DD3BC574D56AB14C670D90352",
+      "DownloadUrl": {
+       "Global": "https://dlcdnets.asus.com/pub/ASUS/mb/02BT/DRV_Bluetooth_QCA_NCM865_TP_W11_64_V3101453_20250514R.zip?model=ProArt X870E-CREATOR WIFI"
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

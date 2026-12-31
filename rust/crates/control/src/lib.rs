@@ -21,6 +21,7 @@ pub mod reports;
 pub mod selfcheck;
 pub mod server;
 pub mod update_check;
+pub mod updates;
 pub mod winapi;
 
 /// The release number, read from the repository's `VERSION` file at build time.

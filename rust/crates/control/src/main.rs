@@ -9,6 +9,7 @@ use nordath_control::http::{Http, UreqHttp};
 use nordath_control::hub::{self, Hub};
 use nordath_control::server::{self, App};
 use nordath_control::update_check;
+use nordath_control::updates::{self, Updates};
 use nordath_control::winapi::{self, Tray, TrayEvent};
 use std::sync::Arc;
 
@@ -40,6 +41,12 @@ fn main() {
     if !demo {
         hub.refresh_autostart();
     }
+    let updates = if demo {
+        let pc = Arc::new(updates::Demo::default());
+        Updates::new(Some(pc.clone()), pc)
+    } else {
+        Updates::new(updates::system(), http.clone())
+    };
     let core = Core::new(backend.clone(), http, hardware.clone());
     core.start();
 
@@ -48,6 +55,7 @@ fn main() {
     let app = Arc::new(App {
         hub,
         core: core.clone(),
+        updates,
         mcp: {
             // the assistants' key and switch (off until the player turns it on) are kept in Nordath Control's folder; the demo keeps none
             let files = (!demo)

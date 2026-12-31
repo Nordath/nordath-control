@@ -119,6 +119,41 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
     buf
 }
 
+/// Windows' own folder of programs (`System32`), asked of Windows and not of the environment, which whoever started the program can change.
+#[cfg(windows)]
+pub fn system_folder() -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    assert!(n > 0 && n < buf.len(), "Windows has no system folder");
+    std::ffi::OsString::from_wide(&buf[..n]).into()
+}
+
+/// Runs a script in Windows' own PowerShell, without a window, and gives what it prints. The script is fixed text: what varies goes in `values`, which it
+/// reads as `$env:NAME`. An error carries what the script threw.
+#[cfg(windows)]
+pub fn powershell(script: &str, values: &[(&str, &std::ffi::OsStr)]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let home = system_folder().join("WindowsPowerShell").join("v1.0");
+    let script = format!(
+        "[Console]::OutputEncoding=New-Object Text.UTF8Encoding($false);$ProgressPreference='SilentlyContinue';try{{{script}\n}}catch{{$_.Exception.Message;exit 1}}"
+    );
+    let out = std::process::Command::new(home.join("powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        // only Windows' own modules: one in the player's folder would run with these rights
+        .env("PSModulePath", home.join("Modules"))
+        .envs(values.iter().copied())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("Windows PowerShell could not be started ({e})"))?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        return Ok(said);
+    }
+    let why = said.lines().last().unwrap_or("").trim_end_matches('.').to_string();
+    Err(if why.is_empty() { "Windows gave no reason".into() } else { why })
+}
+
 /// The scheduled task that starts Nordath Control when the player logs in: with the highest rights (Nordath Control needs them), on battery too, never stopped for running long.
 pub fn autostart_xml(exe: &str, user: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");

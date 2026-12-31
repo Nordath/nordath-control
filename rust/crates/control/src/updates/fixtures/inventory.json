@@ -1,0 +1,89 @@
+{
+ "maker": "ASUSTeK COMPUTER INC.",
+ "board": "ProArt X870E-CREATOR WIFI",
+ "bios": "1512",
+ "biosDate": "2025-06-05",
+ "build": 26300,
+ "drivers": [
+  {
+   "name": "Realtek UcmCx Client Device",
+   "class": "USB",
+   "provider": "Realtek Semiconductor Corp.",
+   "version": "10.0.28000.118",
+   "id": "ACPI\\VEN_RTK&DEV_5452"
+  },
+  {
+   "name": "ITE USB Connector Client Device",
+   "class": "USB",
+   "provider": "ITE",
+   "version": "2.3.8.21",
+   "id": "ACPI\\VEN_ITE&DEV_8853"
+  },
+  {
+   "name": "Realtek High Definition Audio",
+   "class": "MEDIA",
+   "provider": "Realtek Semiconductor Corp.",
+   "version": "6.0.9888.1",
+   "id": "HDAUDIO\\FUNC_01&VEN_10EC&DEV_1168&SUBSYS_1043886B&REV_1001"
+  },
+  {
+   "name": "MediaTek Bluetooth Audio Device",
+   "class": "MEDIA",
+   "provider": "Mediatek Inc.",
+   "version": "1.7.0.52",
+   "id": "SWC\\VEN_0E8D&SID_0001"
+  },
+  {
+   "name": "MediaTek Bluetooth Adapter",
+   "class": "BLUETOOTH",
+   "provider": "Mediatek Inc.",
+   "version": "1.1147.0.610",
+   "id": "USB\\VID_0489&PID_E13A&REV_0100&MI_00"
+  },
+  {
+   "name": "Marvell AQtion 10Gbit Network Adapter",
+   "class": "NET",
+   "provider": "Marvell",
+   "version": "3.1.11.0",
+   "id": "PCI\\VEN_1D6A&DEV_94C0&SUBSYS_87F51043&REV_03"
+  },
+  {
+   "name": "Intel(R) Ethernet Controller I226-V",
+   "class": "NET",
+   "provider": "Intel",
+   "version": "2.1.5.7",
+   "id": "PCI\\VEN_8086&DEV_125C&SUBSYS_88671043&REV_06"
+  },
+  {
+   "name": "MediaTek Wi-Fi 7 MT7927 Wireless LAN Card",
+   "class": "NET",
+   "provider": "MediaTek, Inc.",
+   "version": "5.7.0.6054",
+   "id": "PCI\\VEN_14C3&DEV_7927&SUBSYS_E124105B&REV_00"
+  },
+  {
+   "name": "NVIDIA High Definition Audio",
+   "class": "MEDIA",
+   "provider": "NVIDIA Corporation",
+   "version": "1.4.6.6",
+   "id": "HDAUDIO\\FUNC_01&VEN_10DE&DEV_00AA&SUBSYS_10DE0000&REV_1001"
+  },
+  {
+   "name": "NVIDIA GeForce RTX 5090",
+   "class": "DISPLAY",
+   "provider": "NVIDIA",
+   "version": "32.0.16.2147",
+   "id": "PCI\\VEN_10DE&DEV_2B85&SUBSYS_416F1458&REV_A1"
+  }
+ ],
+ "programs": [
+  {
+   "name": "AMD Chipset Software",
+   "version": "8.09.10.2141"
+  },
+  {
+   "name": "AMD_Chipset_Drivers",
+   "version": "8.09.10.2141"
+  }
+ ]
+}

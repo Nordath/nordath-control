@@ -34,6 +34,7 @@ const ICONS = {
   "board": "<rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\" /><path d=\"M11 9h4a2 2 0 0 0 2-2V3\" /><circle cx=\"9\" cy=\"9\" r=\"2\" /><path d=\"M7 21v-4a2 2 0 0 1 2-2h4\" /><circle cx=\"15\" cy=\"15\" r=\"2\" />",
   "lighting": "<path d=\"M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5\" /><path d=\"M9 18h6\" /><path d=\"M10 22h4\" />",
   "usb": "<circle cx=\"10\" cy=\"7\" r=\"1\" /><circle cx=\"4\" cy=\"20\" r=\"1\" /><path d=\"M4.7 19.3 19 5\" /><path d=\"m21 3-3 1 2 2Z\" /><path d=\"M9.26 7.68 5 12l2 5\" /><path d=\"m10 14 5 2 3.5-3.5\" /><path d=\"m18 12 1-1 1 1-1 1Z\" />",
+  "updates": "<path d=\"M12 17V3\" /><path d=\"m6 11 6 6 6-6\" /><path d=\"M19 21H5\" />",
   "settings": "<path d=\"M10 5H3\" /><path d=\"M12 19H3\" /><path d=\"M14 3v4\" /><path d=\"M16 17v4\" /><path d=\"M21 12h-9\" /><path d=\"M21 19h-5\" /><path d=\"M21 5h-7\" /><path d=\"M8 10v4\" /><path d=\"M8 12H3\" />",
   "check": "<path d=\"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5\" /><path d=\"M3.22 13H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27\" />",
   "mcp": "<path d=\"M12 8V4H8\" /><rect width=\"16\" height=\"12\" x=\"4\" y=\"8\" rx=\"2\" /><path d=\"M2 14h2\" /><path d=\"M20 14h2\" /><path d=\"M15 13v2\" /><path d=\"M9 13v2\" />",
@@ -75,6 +76,7 @@ const PAGES = [
   { id: 'power', label: 'Power', sub: 'What the processor and the graphics card draw, what it costs, and what keeps the PC from resting.' },
   { id: 'board', label: 'Motherboard', sub: 'Temperatures, voltages and the power the PC draws.' },
   { id: 'settings', label: 'Settings', group: 'App', sub: 'How Nordath Control starts, when it warns you, the setup file and the remote view.' },
+  { id: 'updates', label: 'Updates', sub: 'The drivers and the BIOS of this PC, beside the newest their makers offer.' },
   { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter, or a fan slower, than it used to be at the same load?' },
   { id: 'check', label: 'Self-check', sub: 'What works on this PC, what does not, and what to do about it.' },
   { id: 'mcp', label: 'MCP', sub: 'Let an AI assistant read your sensors and drive your fans and lights.' },
@@ -1387,7 +1389,7 @@ function screensSection() {
     r.addEventListener('input', () => { v.textContent = r.value + '%'; send(); });
     return h('div', { class: 'field' }, h('label', null, m.name), r, v);
   });
-  return h('section', { class: 'section' }, h('h2', null, 'Brightness'), h('p', { class: 'note' }, 'The brightness of the screens that accept it over their cable.'), rows);
+  return h('section', { class: 'section' }, h('h2', null, 'Brightness'), rows);
 }
 
 // ---------- maintenance: is a part hotter than it used to be at the same load
@@ -1396,8 +1398,8 @@ function maintenancePage(root) {
   const word = { learning: 'Learning', steady: 'Steady', cooler: 'Cooler', hotter: 'Hotter', 'much-hotter': 'Much hotter' };
   const fanWord = { learning: 'Learning', steady: 'Steady', cooler: 'Faster', hotter: 'Slower', 'much-hotter': 'Much slower' };
   const tone = { learning: 'ok', steady: 'ok', cooler: 'ok', hotter: 'warn', 'much-hotter': 'fail' };
-  root.append(h('section', { class: 'section' }, h('h2', null, 'Maintenance'),
-    h('p', { class: 'note' }, 'Is a part hotter than it used to be at the same load, or a fan slower at the same speed? Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
+  root.append(h('section', { class: 'section' },
+    h('p', { class: 'note' }, 'Nordath Control keeps one small summary a day for a year and compares the last week with what is older than two weeks.')));
   for (const i of state.upkeep)
     root.append(h('div', { class: 'dev roomy check ' + tone[i.verdict] }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, i.verdict === 'learning' ? '·' : mark[tone[i.verdict]]),
       h('div', { class: 'meta' }, h('div', { class: 'n' }, i.key.startsWith('fan:') ? `${i.name}: ${fanWord[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${Math.round(i.delta)}% rpm at the same speed)` : ''}` : `${i.name}: ${word[i.verdict]}${i.delta != null ? ` (${i.delta > 0 ? '+' : ''}${i.delta}°C)` : ''}`), h('div', { class: 's' }, i.text))));
@@ -1409,6 +1411,80 @@ function maintenancePage(root) {
     root.append(h('div', { class: 'dev roomy check ' + d.tone }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, mark[d.tone]),
       h('div', { class: 'meta' }, h('div', { class: 'n' }, d.name + (d.kind ? ' (' + d.kind + ')' : '')), h('div', { class: 's' }, d.text))));
   return () => {};
+}
+
+// ---------- updates: the drivers and the BIOS
+let updatesAll = false; // whether what is up to date is listed too
+const JOB = {
+  restore: 'Making a restore point, to go back to if something goes wrong...', downloading: 'Downloading from the maker...', checking: 'Checking the file and who signed it...',
+  installing: 'Installing. The device may stop for a few seconds.', setup: 'The setup of the maker is open: follow it there.',
+};
+function askInstall(i) {
+  const what = i.action === 'setup'
+    ? `Nordath Control downloads the package from ${i.source}, checks it, and opens the setup of its maker, which you follow yourself.`
+    : i.source === 'Windows Update' ? 'Windows downloads and installs this driver itself.' : `Nordath Control downloads the driver from ${i.source}, checks it, and Windows installs it.`;
+  const effect = { Network: ' The connection stops for a few seconds.', 'Wi-Fi': ' The connection stops for a few seconds.', Bluetooth: ' Bluetooth devices disconnect for a few seconds.', Graphics: ' The screen may go black for a moment.', Audio: ' The sound stops for a moment.' }[i.kind] || '';
+  local = {
+    title: `Install ${i.latest ? i.name + ' ' + i.latest : i.name}?`,
+    text: `${what} Windows makes a restore point first.${effect}`,
+    buttons: [{ label: 'Cancel' }, { label: i.action === 'setup' ? 'Download and open' : 'Install', primary: true, run: () => api('/api/updates/install', { id: i.id }) }],
+  };
+  renderOverlay();
+}
+function updatesPage(root) {
+  const U = state.updates, job = U.job;
+  const running = job && !['ask', 'done', 'failed'].includes(job.stage);
+  const busy = U.checking || running;
+  const waiting = U.items.filter((i) => i.standing === 'newer').length;
+  root.append(h('section', { class: 'section' },
+    h('p', { class: 'note' }, 'Nordath Control looks only when you ask. The makers are then told which part they are asked about: ASUS the model of the motherboard, NVIDIA the model of the card. Windows Update is asked too, on any PC.'),
+    U.available ? null : h('p', { class: 'note' }, 'Updates can only be looked for on Windows.'),
+    h('div', { class: 'field' }, h('button', { class: 'btn' + (U.checked ? '' : ' primary'), disabled: busy || !U.available, onclick: () => api('/api/updates/check') }, U.checking ? 'Looking...' : U.checked ? 'Look again' : 'Look for updates'),
+      U.checking ? h('span', { class: 'note inline' }, 'Windows Update can take a minute.') : null)));
+  // what an install is doing is said on the line of the update itself
+  let bar = null;
+  const jobParts = (item) => {
+    const line = (...c) => h('div', { class: 's', role: 'status' }, ...c);
+    const dismiss = (label) => h('button', { class: 'btn small', onclick: () => api('/api/updates/dismiss') }, label);
+    if (running) {
+      if (job.stage === 'downloading') bar = h('i');
+      return [line(JOB[job.stage]), bar && h('div', { class: 'progress' }, bar),
+        ['restore', 'downloading', 'checking'].includes(job.stage) ? h('div', { class: 'field' }, h('button', { class: 'btn small', onclick: () => api('/api/updates/cancel') }, 'Cancel')) : null];
+    }
+    if (job.stage === 'ask')
+      return [line(`Windows could not make a restore point. It says: ${job.text}. System Protection is often off: turn it on in Windows (search for "Create a restore point"), then try again. Without one, a driver that goes wrong has to be put back by hand in the Device Manager.`),
+        h('div', { class: 'field' }, dismiss('Cancel'), item ? h('button', { class: 'btn small', onclick: () => api('/api/updates/install', { id: item.id }) }, 'Try again') : null,
+          item ? h('button', { class: 'btn small danger', onclick: () => api('/api/updates/install', { id: item.id, withoutRestorePoint: true }) }, 'Install without one') : null)];
+    return [line((job.stage === 'done' ? (job.restart ? 'Restart Windows to finish. ' : '') : 'Not installed. ') + job.text), h('div', { class: 'field' }, dismiss('Close'))];
+  };
+  const jobItem = job && U.checked && !U.checking ? U.items.find((i) => i.id === job.item) : null;
+  if (job && !jobItem) root.append(h('div', { class: 'dev roomy' }, h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Last update'), ...jobParts(null))));
+  for (const p of U.problems) root.append(h('div', { class: 'dev roomy check warn' }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, '!'), h('div', { class: 'meta' }, h('div', { class: 's' }, p))));
+  if (U.checked && !U.checking) {
+    const mark = { newer: ['warn', '↑'], current: ['ok', '✓'], unknown: ['', '·'] };
+    const row = (i) => {
+      const [tone, sign] = mark[i.standing];
+      const versions = i.standing === 'newer' && i.installed ? `${i.installed} installed, ${i.latest} available`
+        : i.standing === 'current' ? `${i.installed}, up to date` : [i.installed && `${i.installed} installed`, i.latest && `${i.latest} offered`].filter(Boolean).join(', ');
+      const about = [i.source, i.date && 'released ' + i.date, i.standing !== 'current' && i.size].filter(Boolean).join(' - ');
+      const act = i.action === 'page' ? h('a', { class: 'btn small', href: i.page, target: '_blank', rel: 'noopener noreferrer' }, 'Open its page', icon('out'))
+        : i.standing === 'current' || i === jobItem ? null
+        : h('button', { class: 'btn small' + (i.standing === 'newer' ? ' primary' : ''), disabled: busy, 'aria-label': 'Install ' + i.name, onclick: () => askInstall(i) }, 'Install');
+      return h('div', { class: 'dev roomy check ' + tone }, h('span', { class: 'cmark', 'aria-hidden': 'true' }, sign),
+        h('div', { class: 'meta' }, h('div', { class: 'n' }, `${i.kind}: ${i.name}`), versions ? h('div', { class: 's' }, versions) : null, h('div', { class: 's' }, about), i.note ? h('div', { class: 's' }, i.note) : null, ...(i === jobItem ? jobParts(i) : [])),
+        act && h('div', { class: 'actions' }, act));
+    };
+    const current = U.items.filter((i) => i.standing === 'current' && i !== jobItem);
+    root.append(h('section', { class: 'section' }, h('h2', null, waiting ? `${waiting} update${waiting === 1 ? '' : 's'} available` : 'Nothing newer was found'),
+      h('p', { class: 'note' }, `${U.asus ? 'ASUS often lists a version later than the maker of the part, and tests it on this motherboard.' : 'The maker of this motherboard does not let a program read its list: Windows Update has most drivers, and the page of the maker has the rest.'} A driver that works well does not have to be replaced.`)));
+    // the one just installed keeps its place until its message is closed
+    for (const i of U.items.filter((x) => x.standing !== 'current' || x === jobItem)) root.append(row(i));
+    if (current.length) {
+      root.append(h('div', { class: 'field' }, h('button', { class: 'btn', 'aria-expanded': String(updatesAll), onclick: () => { updatesAll = !updatesAll; render(); } }, updatesAll ? 'Hide what is up to date' : `Show what is up to date (${current.length})`)));
+      if (updatesAll) for (const i of current) root.append(row(i));
+    }
+  }
+  return () => { if (bar && state.updates.job) bar.style.width = Math.round(state.updates.job.progress * 100) + '%'; };
 }
 
 // ---------- power: what the PC draws, what it costs, what keeps it from resting
@@ -1430,7 +1506,7 @@ function powerPage(root) {
   });
   const label = (x, anchor, t) => { const el = svg('text', { class: 'ax', x, y: H - 6, 'text-anchor': anchor }); el.textContent = t; return el; };
   chart.append(label(L, 'start', '30 days ago'), label(W - L, 'end', 'today'), label(W / 2, 'middle', 'most in a day: ' + kwh(max)));
-  root.append(h('section', { class: 'section' }, h('h2', null, 'Power'),
+  root.append(h('section', { class: 'section' },
     h('p', { class: 'note' }, 'The power the processor and the graphics card report, added up over time. Screens, drives and fans are not counted, so a wall meter will read more. Kept one figure a day for a year.'),
     h('div', { class: 'statrow' }, stat('Today', P.todayKwh, P.todayCost), stat('Last 7 days', P.weekKwh, P.weekCost), stat('Last 30 days', P.monthKwh, P.monthCost)), chart,
     h('div', { class: 'field' }, h('label', null, 'Price of a kilowatt-hour'), price, cur)));
@@ -1730,6 +1806,7 @@ function signature() {
     case 'mcp': return S.mcp.enabled + S.mcp.key;
     case 'settings': return JSON.stringify(S.options) + JSON.stringify(S.remote);
     case 'check': return JSON.stringify(S.check);
+    case 'updates': return JSON.stringify({ ...S.updates, job: S.updates.job && { ...S.updates.job, progress: 0 } }) + updatesAll;
     case 'maintenance': return JSON.stringify(S.upkeep) + JSON.stringify(S.power.drives);
     case 'power': return JSON.stringify(S.power) + S.usb.devices.length;
     case 'screens': return S.monitors.map((m) => m.id).join();
@@ -1757,7 +1834,7 @@ function render(force) {
     root.replaceChildren();
     const box = h('div', { class: 'wrap' });
     root.append(box);
-    const build = { dashboard, fans: fansPage, processor: processorPage, graphics: graphicsPage, memory: memoryPage, storage: storagePage, network: networkPage, board: boardPage, lighting: lightingPage, usb: usbPage, screens: screensPage, settings: settingsPage, maintenance: maintenancePage, power: powerPage, check: checkPage, mcp: mcpPage }[page];
+    const build = { dashboard, fans: fansPage, processor: processorPage, graphics: graphicsPage, memory: memoryPage, storage: storagePage, network: networkPage, board: boardPage, lighting: lightingPage, usb: usbPage, screens: screensPage, settings: settingsPage, updates: updatesPage, maintenance: maintenancePage, power: powerPage, check: checkPage, mcp: mcpPage }[page];
     mounted = { page, sig, update: build(box) };
     $('main').scrollTop = keep;
   }

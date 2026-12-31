@@ -11,6 +11,7 @@ use crate::core::Core;
 use crate::hardware::{Fan, Kind, Zone};
 use crate::hub::{self, FanSetting, Hub};
 use crate::mcp::Mcp;
+use crate::updates::Updates;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -36,6 +37,8 @@ pub struct App {
     pub hub: Hub,
     pub core: Arc<Core>,
     pub mcp: Mcp,
+    /// The drivers and the BIOS. Only the page reaches it: neither the phone page nor an assistant.
+    pub updates: Arc<Updates>,
     /// Ends the program (the tray's Exit does the same).
     pub quit: Box<dyn Fn() + Send + Sync>,
     /// Ends the program and starts it again (every driver, light and sensor is opened anew). It only comes back when it could not start the new copy.
@@ -276,6 +279,7 @@ pub fn state_json(app: &App) -> Value {
         "board": {"chips": snap.machine.chips, "untested": snap.machine.untested, "hubs": snap.machine.hubs, "allowed": app.hub.drives_untested(), "note": snap.machine.board_note},
         "gpuFans": snap.machine.gpu_fans,
         "usb": app.core.json(),
+        "updates": app.updates.json(),
         "mcp": {"enabled": app.mcp.enabled(), "key": app.mcp.key()},
         "instance": instance().to_string(),
         "smart": {
@@ -739,6 +743,33 @@ fn route(app: &App, req: &Request) -> Response {
             app.core.open_release_page();
             Response::ok()
         }
+        ("POST", "/api/updates/check") => match app.updates.check() {
+            Ok(()) => Response::ok(),
+            Err(e) => Response::error(409, &e),
+        },
+        ("POST", "/api/updates/install") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            // an id of the list and nothing else: what it stands for is looked up, never taken from the page
+            let Some(id) = v.get("id").and_then(Value::as_str) else {
+                return Response::error(400, "Say which update.");
+            };
+            let without = v.get("withoutRestorePoint").and_then(Value::as_bool).unwrap_or(false);
+            match app.updates.install(id, without) {
+                Ok(()) => Response::ok(),
+                Err(e) => Response::error(409, &e),
+            }
+        }
+        ("POST", "/api/updates/cancel") => {
+            app.updates.cancel();
+            Response::ok()
+        }
+        ("POST", "/api/updates/dismiss") => {
+            app.updates.dismiss();
+            Response::ok()
+        }
         ("POST", "/api/mcp") => {
             let v = match body_json(req) {
                 Ok(v) => v,
@@ -1034,6 +1065,7 @@ mod tests {
             hub,
             core,
             mcp: Mcp::open("m".repeat(48), None),
+            updates: Updates::new(None, Arc::new(FakeHttp::default())),
             quit: Box::new(|| {}),
             restart: Box::new(|| Ok(())),
         }
@@ -1131,6 +1163,25 @@ mod tests {
         assert_eq!(status(&app, request("POST", "/api/usb", &form, body)), 415);
         let nokey = [("content-type", "application/json"), ("origin", "http://127.0.0.1:4711")];
         assert_eq!(status(&app, request("POST", "/api/usb", &nokey, body)), 403);
+    }
+
+    #[test]
+    fn an_update_is_named_by_its_id_and_only_the_page_can_ask_for_one() {
+        let app = app();
+        assert_eq!(
+            status(&app, post("/api/updates/install", r#"{"url":"https://dlcdnets.asus.com/a.zip"}"#)),
+            400
+        );
+        // no Windows here: refused, and nothing is running
+        assert_eq!(status(&app, post("/api/updates/install", r#"{"id":"asus-0"}"#)), 409);
+        assert_eq!(status(&app, post("/api/updates/check", "{}")), 409);
+        let mut stranger = post("/api/updates/install", r#"{"id":"asus-0"}"#);
+        stranger.headers.remove("origin");
+        assert_eq!(status(&app, stranger), 403);
+        // neither an assistant nor the phone page knows of it
+        for source in [include_str!("mcp.rs"), include_str!("remote.rs")] {
+            assert!(!source.contains("updates"));
+        }
     }
 
     #[test]
