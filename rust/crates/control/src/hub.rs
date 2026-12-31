@@ -324,7 +324,12 @@ const KEEP_RUNS: usize = 8;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub fans: HashMap<String, FanSetting>,
+    /// The choice for each light, and under `EVERY` the one for all of them.
     pub lights: HashMap<String, Light>,
+    /// Every light has the choice under `EVERY`, whatever its own is (kept for when the player goes back to one by one).
+    pub same_light: bool,
+    /// How much of its red, green and blue each light gives (percent), so that lights with different LEDs show one colour alike.
+    pub matches: HashMap<String, [u8; 3]>,
     /// The player's own fan profiles: a name and the choice for each fan.
     pub profiles: HashMap<String, HashMap<String, FanSetting>>,
     /// The profile applied last (its name or a built-in's key), shown as chosen until a fan is changed by hand.
@@ -369,6 +374,13 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// What a light is to show, when the player chose something.
+    fn light_of(&self, id: &str) -> Option<Light> {
+        let every = self.lights.get(EVERY);
+        let own = self.lights.get(id).filter(|_| !self.same_light);
+        own.or(every).copied()
+    }
+
     pub fn to_json(&self) -> Value {
         let fans: serde_json::Map<String, Value> = self.fans.iter().map(|(id, s)| (id.clone(), s.to_json())).collect();
         let lights: serde_json::Map<String, Value> = self.lights.iter().map(|(id, l)| (id.clone(), light_to_json(l))).collect();
@@ -382,7 +394,7 @@ impl Settings {
                 )
             })
             .collect();
-        json!({"fans": fans, "lights": lights, "profiles": profiles, "profile": self.profile,
+        json!({"fans": fans, "lights": lights, "sameLight": self.same_light, "lightMatch": self.matches, "profiles": profiles, "profile": self.profile,
                "calibration": self.calibration.as_ref().map(Calibration::to_json),
                "runs": self.runs.iter().map(|r| json!({"cal": r.cal.to_json(), "placed": r.placed})).collect::<Vec<_>>(),
                "gpuModel": self.gpu_model.as_ref().map(Calibration::to_json),
@@ -467,6 +479,18 @@ impl Settings {
             for (id, l) in lights {
                 if let Some(light) = light_from_json(l) {
                     out.lights.insert(id.clone(), light);
+                }
+            }
+        }
+        out.same_light = out.lights.contains_key(EVERY)
+            && v.get("sameLight")
+                .and_then(Value::as_bool)
+                // a file from before the two modes: one choice for all and no other
+                .unwrap_or(out.lights.len() == 1);
+        if let Some(matches) = v.get("lightMatch").and_then(Value::as_object) {
+            for (id, m) in matches {
+                if let Some(m) = match_from_json(m).filter(|m| *m != [100; 3]) {
+                    out.matches.insert(id.clone(), m);
                 }
             }
         }
@@ -784,6 +808,34 @@ const LOCATE_FOR: Duration = Duration::from_secs(5);
 struct Applied {
     fans: HashMap<String, Option<u8>>,
     lights: HashMap<String, Light>,
+    /// How many times in a row a light refused what it was told.
+    refused: HashMap<String, u8>,
+}
+
+/// The name under which the last choice for every light is kept.
+const EVERY: &str = "*";
+/// The least a channel can be turned down to, in percent.
+const LEAST_MATCH: u64 = 20;
+
+/// Three percentages, one for each channel, or nothing when they make no sense.
+pub fn match_from_json(v: &Value) -> Option<[u8; 3]> {
+    let list = v.as_array().filter(|l| l.len() == 3)?;
+    let mut out = [100; 3];
+    for (o, n) in out.iter_mut().zip(list) {
+        *o = n.as_u64().filter(|n| (LEAST_MATCH..=100).contains(n))? as u8;
+    }
+    Some(out)
+}
+
+/// A light as its device has to be told it to look like the others.
+fn matched(light: Light, m: Option<&[u8; 3]>) -> Light {
+    let Some(m) = m else { return light };
+    let turn = |c: [u8; 3]| [0, 1, 2].map(|i| ((c[i] as u16 * m[i] as u16 + 50) / 100) as u8);
+    Light {
+        color: turn(light.color),
+        color2: turn(light.color2),
+        ..light
+    }
 }
 
 /// Why the benchmark cannot run, or None when it can.
@@ -1084,7 +1136,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
         let preview = s.danger_preview.is_some_and(|t| t > now);
         let danger = preview || (!s.settings.alerts_off && !s.settings.danger_red_off && s.alerter.any_active());
         for zone in &lights {
-            let mut want = s.settings.lights.get(&zone.id).copied();
+            let mut want = s.settings.light_of(&zone.id);
             let follow = if s.settings.follow_on {
                 crate::automation::follow_of_zone(s.settings.zone_follow.get(&zone.id).map(String::as_str), s.settings.follow.as_ref())
                     .and_then(|f| sensor_value(&sensors, &f.sensor).map(|v| f.color(v)))
@@ -1107,7 +1159,7 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
                     ..want.unwrap_or_default()
                 });
             }
-            if let Some(want) = want {
+            if let Some(want) = want.map(|l| matched(l, s.settings.matches.get(&zone.id))) {
                 if applied.lights.get(&zone.id) != Some(&want) {
                     light_jobs.push((zone.id.clone(), want));
                 }
@@ -1213,9 +1265,21 @@ fn step(hw: &dyn Hardware, shared: &Mutex<Shared>, applied: &mut Applied) {
         }
     }
     for (id, light) in light_jobs {
-        applied.lights.insert(id.clone(), light);
-        if let Err(e) = hw.set_light(&id, light) {
-            error = Some(e);
+        match hw.set_light(&id, light) {
+            Ok(()) => {
+                applied.refused.remove(&id);
+                applied.lights.insert(id, light);
+            }
+            Err(e) => {
+                // a light that missed its colour is told again at the next turns, but one that never takes it is left alone
+                let n = applied.refused.entry(id.clone()).or_default();
+                *n += 1;
+                if *n >= 3 {
+                    applied.refused.remove(&id);
+                    applied.lights.insert(id, light);
+                }
+                error = Some(e);
+            }
         }
     }
     if error.is_some() {
@@ -1607,18 +1671,33 @@ impl Hub {
 
     /// What a light is set to: the player's choice, else what the device said.
     pub fn light(&self, zone: &LightZone) -> Light {
-        self.shared
-            .lock()
-            .unwrap()
-            .settings
-            .lights
-            .get(&zone.id)
-            .copied()
-            .unwrap_or(zone.light)
+        let s = self.shared.lock().unwrap();
+        s.settings.light_of(&zone.id).unwrap_or(zone.light)
+    }
+
+    /// How much of each channel a light gives, in percent.
+    pub fn light_match(&self, id: &str) -> [u8; 3] {
+        self.shared.lock().unwrap().settings.matches.get(id).copied().unwrap_or([100; 3])
+    }
+
+    pub fn set_light_match(&self, id: &str, m: [u8; 3]) {
+        let mut s = self.shared.lock().unwrap();
+        if m == [100; 3] {
+            s.settings.matches.remove(id);
+        } else {
+            s.settings.matches.insert(id.to_string(), m);
+        }
+        drop(s);
+        self.changed();
     }
 
     pub fn set_light(&self, id: &str, light: Light) {
         let mut s = self.shared.lock().unwrap();
+        if s.settings.same_light {
+            // one light goes its own way: the others keep the colour they shared
+            s.settings.same_light = false;
+            s.settings.lights.retain(|k, _| k == EVERY);
+        }
         if s.settings.lights.get(id) != Some(&light) {
             s.settings.lights.insert(id.to_string(), light);
             self.changed();
@@ -1792,13 +1871,36 @@ impl Hub {
     /// One light for every light (the same colour on the whole PC).
     pub fn set_all_lights(&self, light: Light) {
         let mut s = self.shared.lock().unwrap();
-        let ids: Vec<String> = s.snapshot.lights.iter().map(|z| z.id.clone()).collect();
-        for id in ids {
-            // a light that cannot do the effect keeps its own (the hardware refuses what it cannot do)
-            s.settings.lights.insert(id, light);
-        }
+        s.settings.same_light = true;
+        s.settings.lights.insert(EVERY.into(), light);
         drop(s);
         self.changed();
+    }
+
+    /// One choice for every light, or each its own. Going to one takes the last one made for all, else what the first light shows; going back gives each
+    /// light its own again.
+    pub fn set_same_light(&self, same: bool) {
+        let mut s = self.shared.lock().unwrap();
+        if s.settings.same_light == same {
+            return;
+        }
+        if same && !s.settings.lights.contains_key(EVERY) {
+            let Some(first) = s.snapshot.lights.first().cloned() else { return };
+            let light = s.settings.light_of(&first.id).unwrap_or(first.light);
+            s.settings.lights.insert(EVERY.into(), light);
+        }
+        s.settings.same_light = same;
+        drop(s);
+        self.changed();
+    }
+
+    pub fn same_light(&self) -> bool {
+        self.shared.lock().unwrap().settings.same_light
+    }
+
+    /// The choice for every light, when one was made.
+    pub fn every_light(&self) -> Option<Light> {
+        self.shared.lock().unwrap().settings.lights.get(EVERY).copied()
     }
 
     /// Keeps every light, and the fan profile that is chosen, under a name.
@@ -1812,7 +1914,7 @@ impl Hub {
             .snapshot
             .lights
             .iter()
-            .map(|z| (z.id.clone(), s.settings.lights.get(&z.id).copied().unwrap_or(z.light)))
+            .map(|z| (z.id.clone(), s.settings.light_of(&z.id).unwrap_or(z.light)))
             .collect();
         lights.sort_by(|a, b| a.0.cmp(&b.0));
         let profile = s.settings.profile.clone();
@@ -1825,8 +1927,17 @@ impl Hub {
     pub fn apply_scene(&self, name: &str) -> Result<(), String> {
         let mut s = self.shared.lock().unwrap();
         let scene = s.settings.scenes.get(name).cloned().ok_or("No such scene.")?;
-        for (id, light) in scene.lights {
-            s.settings.lights.insert(id, light);
+        // a scene of one colour is one colour for every light, those that were not there when it was kept too
+        let first = scene.lights.first().map(|(_, l)| *l);
+        s.settings.same_light = scene.lights.iter().all(|(_, l)| Some(*l) == first) && first.is_some();
+        match first {
+            Some(light) if s.settings.same_light => {
+                s.settings.lights.insert(EVERY.into(), light);
+            }
+            _ => {
+                s.settings.lights.remove(EVERY);
+                s.settings.lights.extend(scene.lights);
+            }
         }
         // a scene is a choice of the player: lights that followed a temperature stop
         s.settings.follow_on = false;
@@ -2075,6 +2186,83 @@ mod tests {
         shared.lock().unwrap().settings.fans.get_mut("case-rear").unwrap().mode = Mode::Auto;
         step(&hw, &shared, &mut applied);
         assert_eq!(hw.fans().iter().find(|f| f.id == "case-rear").unwrap().percent, own);
+    }
+
+    #[test]
+    fn one_colour_for_every_light_holds_for_the_ones_that_show_up_later_and_matches_their_leds() {
+        let rig = Desk::new();
+        let shared = Mutex::new(Shared::default());
+        let mut applied = Applied::default();
+        {
+            let mut s = shared.lock().unwrap();
+            s.settings.lights.insert(EVERY.into(), red());
+            s.settings.matches.insert("b".into(), [50, 100, 100]);
+        }
+        rig.deaf.store(2, Ordering::SeqCst);
+        step(rig.as_ref(), &shared, &mut applied);
+        assert!(rig.lit.lock().unwrap().is_empty(), "both refused");
+        // they are told again
+        step(rig.as_ref(), &shared, &mut applied);
+        let lit = rig.lit.lock().unwrap().clone();
+        assert_eq!((lit["a"].color, lit["b"].color), ([255, 0, 0], [128, 0, 0]));
+        assert_eq!(lit["a"].brightness, lit["b"].brightness);
+        // a light that never takes it is not asked for ever
+        shared.lock().unwrap().settings.lights.insert(EVERY.into(), Light::default());
+        rig.deaf.store(100, Ordering::SeqCst);
+        for _ in 0..10 {
+            step(rig.as_ref(), &shared, &mut applied);
+        }
+        assert_eq!(rig.deaf.load(Ordering::SeqCst), 94);
+        // the file keeps them, and nonsense is left out
+        let mut s = shared.lock().unwrap().settings.to_json();
+        s["lightMatch"]["c"] = json!([0, 100, 100]);
+        s["lightMatch"]["d"] = json!([90, 100]);
+        let back = Settings::from_json(&s);
+        assert_eq!(back.matches, HashMap::from([("b".to_string(), [50, 100, 100])]));
+        assert_eq!(back.lights[EVERY], Light::default());
+        assert!(!back.same_light);
+        s.as_object_mut().unwrap().remove("sameLight");
+        assert!(Settings::from_json(&s).same_light);
+    }
+
+    #[test]
+    fn one_colour_for_all_and_one_each_are_two_modes_and_each_is_kept() {
+        let rig = Desk::new();
+        let hub = Hub::start(rig.clone(), None);
+        wait("the lights are read", || !hub.snapshot().lights.is_empty());
+        let blue = Light {
+            color: [0, 0, 255],
+            ..red()
+        };
+        hub.set_light("a", red());
+        hub.set_light("b", blue);
+        wait("each its own", || rig.lit("a") == Some(red()) && rig.lit("b") == Some(blue));
+        // one for all starts from what the first light shows
+        hub.set_same_light(true);
+        assert!(hub.same_light());
+        wait("all alike", || rig.lit("b") == Some(red()));
+        let green = Light {
+            color: [0, 255, 0],
+            ..red()
+        };
+        hub.set_all_lights(green);
+        wait("all green", || rig.lit("a") == Some(green) && rig.lit("b") == Some(green));
+        // going back gives each its own again
+        hub.set_same_light(false);
+        wait("their own again", || rig.lit("a") == Some(red()) && rig.lit("b") == Some(blue));
+        // one light set alone (by an assistant) leaves the others as they are
+        hub.set_all_lights(green);
+        hub.set_light("a", blue);
+        assert!(!hub.same_light());
+        wait("only that one", || rig.lit("a") == Some(blue) && rig.lit("b") == Some(green));
+        // a scene brings its mode back with it
+        hub.save_scene("two").unwrap();
+        hub.set_all_lights(red());
+        hub.save_scene("one").unwrap();
+        hub.apply_scene("two").unwrap();
+        assert!(!hub.same_light());
+        hub.apply_scene("one").unwrap();
+        assert!(hub.same_light() && hub.every_light() == Some(red()));
     }
 
     #[test]
@@ -2765,6 +2953,8 @@ mod tests {
         temp: Mutex<f32>,
         lit: Mutex<HashMap<String, Light>>,
         asked: Mutex<HashMap<String, Option<u8>>>,
+        /// How many more times a light refuses what it is told.
+        deaf: AtomicU32,
     }
 
     impl Desk {
@@ -2773,6 +2963,7 @@ mod tests {
                 temp: Mutex::new(40.0),
                 lit: Mutex::default(),
                 asked: Mutex::default(),
+                deaf: AtomicU32::new(0),
             })
         }
         fn lit(&self, id: &str) -> Option<Light> {
@@ -2805,6 +2996,11 @@ mod tests {
                 .collect()
         }
         fn set_light(&self, id: &str, light: Light) -> Result<(), String> {
+            let deaf = self.deaf.load(Ordering::SeqCst);
+            if deaf > 0 {
+                self.deaf.store(deaf - 1, Ordering::SeqCst);
+                return Err("busy".into());
+            }
             self.lit.lock().unwrap().insert(id.to_string(), light);
             Ok(())
         }

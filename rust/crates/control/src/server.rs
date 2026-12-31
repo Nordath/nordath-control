@@ -263,7 +263,7 @@ pub fn state_json(app: &App) -> Value {
     let lights: Vec<Value> = snap
         .lights
         .iter()
-        .map(|z| json!({"id": z.id, "name": z.name, "device": z.device, "light": hub::light_to_json(&app.hub.light(z))}))
+        .map(|z| json!({"id": z.id, "name": z.name, "device": z.device, "light": hub::light_to_json(&app.hub.light(z)), "match": app.hub.light_match(&z.id)}))
         .collect();
     let layout = app.hub.layout();
     json!({
@@ -314,6 +314,7 @@ pub fn state_json(app: &App) -> Value {
         "remote": {"on": app.hub.remote().0, "pin": if app.hub.remote().0 { app.hub.remote().1 } else { String::new() }, "port": crate::remote::PORT, "addresses": crate::winapi::local_addresses()},
         "upkeep": app.hub.upkeep().iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "scenes": app.hub.scenes().iter().map(|(n, p)| json!({"name": n, "profile": p})).collect::<Vec<_>>(),
+        "sameLight": app.hub.same_light(), "everyLight": app.hub.every_light().as_ref().map(hub::light_to_json),
         "follow": {"on": app.hub.follow().1, "rule": app.hub.follow().0.map(|f| f.to_json()),
                    "zones": app.hub.zone_follow().0, "dangerRed": app.hub.zone_follow().1,
                    "presets": crate::automation::presets().iter().map(|p| json!({"id": p.id, "name": p.name, "rule": p.follow.to_json()})).collect::<Vec<_>>()},
@@ -673,6 +674,31 @@ fn route(app: &App, req: &Request) -> Response {
             match done {
                 Ok(()) => Response::ok(),
                 Err(why) => Response::error(400, &why),
+            }
+        }
+        ("POST", "/api/light/same") => match body_json(req).map(|v| v.get("same").and_then(Value::as_bool)) {
+            Ok(Some(same)) => {
+                app.hub.set_same_light(same);
+                Response::ok()
+            }
+            Ok(None) => Response::error(400, "Say yes or no."),
+            Err(r) => r,
+        },
+        ("POST", "/api/light/match") => {
+            let v = match body_json(req) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let id = v.get("id").and_then(Value::as_str).unwrap_or_default();
+            if !app.hub.snapshot().lights.iter().any(|z| z.id == id) {
+                return Response::error(404, "No such light.");
+            }
+            match v.get("match").and_then(hub::match_from_json) {
+                Some(m) => {
+                    app.hub.set_light_match(id, m);
+                    Response::ok()
+                }
+                None => Response::error(400, "That is not a correction."),
             }
         }
         ("POST", "/api/light") => {
@@ -1356,6 +1382,28 @@ mod tests {
                 post("/api/light", &json!({"id": "*", "light": {"effect": "disco"}}).to_string())
             ),
             400
+        );
+        let state = state_of(&app);
+        let lights = state["lights"].as_array().unwrap();
+        assert!(lights.iter().all(|z| z["light"] == lights[0]["light"]));
+        assert_eq!((&state["sameLight"], &state["everyLight"]), (&json!(true), &lights[0]["light"]));
+        assert_eq!(status(&app, post("/api/light/same", r#"{"same":"maybe"}"#)), 400);
+        assert_eq!(status(&app, post("/api/light/same", r#"{"same":false}"#)), 200);
+        assert_eq!(state_of(&app)["sameLight"], false);
+        assert_eq!(status(&app, post("/api/light/same", r#"{"same":true}"#)), 200);
+        // a correction changes what the device is told, never the colour that is shown
+        let first = lights[0]["id"].clone();
+        for (m, code) in [(json!([80, 100, 60]), 200), (json!([80, 100]), 400), (json!([0, 100, 100]), 400)] {
+            assert_eq!(
+                status(&app, post("/api/light/match", &json!({"id": first, "match": m}).to_string())),
+                code
+            );
+        }
+        assert_eq!(status(&app, post("/api/light/match", r#"{"id":"nope","match":[90,90,90]}"#)), 404);
+        let now = state_of(&app);
+        assert_eq!(
+            (&now["lights"][0]["match"], &now["lights"][0]["light"]),
+            (&json!([80, 100, 60]), &lights[0]["light"])
         );
         assert_eq!(status(&app, post("/api/scene", r#"{"action":"save","name":"Night"}"#)), 200);
         assert_eq!(status(&app, post("/api/scene", r#"{"action":"save","name":""}"#)), 400);

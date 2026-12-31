@@ -117,6 +117,16 @@ struct Found {
     notes: Vec<String>,
 }
 
+/// The name a device gives itself, as the page should show it: single spaces, and its maker in front.
+fn tidy(vid: u16, name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    match words.split_first() {
+        Some((first, rest)) if vid == 0x1B1C && first.eq_ignore_ascii_case("corsair") => format!("Corsair {}", rest.join(" ")),
+        Some(_) if vid == 0x1B1C => format!("Corsair {}", words.join(" ")),
+        _ => words.join(" "),
+    }
+}
+
 /// Looks through the HID devices: opens the motherboard's Aura controller and the controllers of `usb/`, and lists the lit devices that Nordath Control has no
 /// driver for. A device that is not known is never opened.
 fn find_lights() -> Found {
@@ -135,12 +145,7 @@ fn find_lights() -> Found {
     let mut seen: Vec<(u16, u16, String, i32)> = Vec::new();
     for info in api.device_list() {
         let (vid, pid) = (info.vendor_id(), info.product_id());
-        let own_name = info
-            .product_string()
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .unwrap_or("")
-            .to_string();
+        let own_name = tidy(vid, info.product_string().unwrap_or(""));
         let serial = info.serial_number().unwrap_or("").to_string();
         let open = || {
             let device = api.open_path(info.path()).map_err(|e| e.to_string())?;

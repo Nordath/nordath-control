@@ -84,7 +84,8 @@ impl Blackwell {
         let level = (light.brightness.min(100) as u16 * BRIGHTEST as u16).div_ceil(100).max(1) as u8;
         let (mode, brightness) = match light.effect {
             Effect::Off => (0, level),
-            Effect::Static => (1, level),
+            // the chip has ten steps of brightness only: the colour is told as it is to be seen, as on the other lights
+            Effect::Static => (1, BRIGHTEST),
             Effect::Breathing => (2, BRIGHTEST),
             Effect::Strobe => (3, level),
             Effect::ColorCycle => (5, level),
@@ -93,8 +94,13 @@ impl Blackwell {
             Effect::Rainbow => (6, level),
             Effect::Starry => return self.frame(bus, light, 0.0),
         };
+        let color = if light.effect == Effect::Static {
+            effects::frame(*light, 1, 0.0)[0]
+        } else {
+            light.color
+        };
         for zone in self.layout.zones() {
-            self.zone(bus, SET, zone, mode, brightness, light.color)?;
+            self.zone(bus, SET, zone, mode, brightness, color)?;
         }
         Ok(())
     }
@@ -172,7 +178,7 @@ mod tests {
         c.writes.clear();
         b.set(&mut c, &light(Effect::Static)).unwrap();
         assert_eq!(c.writes.len(), 6);
-        assert_eq!(c.writes[5][..12], [0x12, 1, 1, 3, 5, 255, 100, 0, 0, 5, 0, 0]);
+        assert_eq!(c.writes[5][..12], [0x12, 1, 1, 3, 10, 128, 50, 0, 0, 5, 0, 0]);
         c.writes.clear();
         b.set(&mut c, &light(Effect::Off)).unwrap();
         assert_eq!(c.writes[0][..3], [0x12, 1, 0]);

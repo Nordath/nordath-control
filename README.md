@@ -19,7 +19,7 @@
 
 ## About
 
-A control centre for a PC that does everything itself, with no big app to install: sensors (processor, graphics card, drives, network, batteries), fan control with curves, profiles and a **Smart** mode that learns your PC's cooling, a liquid cooler, lights (scenes, effects, lights that follow a temperature, the memory sticks driven directly), screen brightness, warnings, an MCP server for AI assistants, and the USB devices, which it can virtually switch off.
+A control centre for a PC that does everything itself, with no big app to install: sensors (processor, graphics card, drives, network, batteries), fan control with curves, profiles and a **Smart** mode that learns your PC's cooling, a liquid cooler, lights (effects, lights that follow a temperature, the memory sticks driven directly), screen brightness, warnings, an MCP server for AI assistants, and the USB devices, which it can virtually switch off.
 
 ### Built With
 
@@ -46,7 +46,7 @@ Launch the `.exe`. Nordath Control lives in the tray and serves its interface to
 | --- | --- |
 | Dashboard | The state of the PC at a glance: the main temperatures, loads, power and fan speeds as graphs. A temperature that is high turns red |
 | Fans | A profile bar (Smart, Auto, Super Silent, Silent, Balanced, Performance, Fixed with one slider for every fan, and your own), a curve or a fixed speed per fan, a link to follow another fan, a test and a locate button, an **Ignore** button for a fan that reads 0 RPM (an empty header), and a warning on a fan that stalls or turns weakly |
-| Lighting | Effect, colour and brightness of each light (the motherboard, the memory sticks, the ARGB headers, the liquid cooler, the keyboard); **scenes**; one colour for **every light**; lights that **follow a temperature** |
+| Lighting | Effect, colour and brightness of each light (the motherboard, the memory sticks, the ARGB headers, the liquid cooler, the keyboard); one colour for **every light**, with a correction for each one, because the same colour code does not look the same on every maker's LEDs; lights that **follow a temperature** |
 | Screens | The brightness of the screens that accept it over their cable |
 | USB devices | Switch a device off so no application can read it. A controller keeps its power and its lights |
 | Processor, Graphics card, Memory, Storage, Network | One page each, as in Task Manager: the big graphs (utilization and each thread; 3D, copy, video encode and decode; memory in use; active time, speeds and response time; send and receive) and the lists beside them (base speed, caches, slots and speed of the memory, the card's driver and place on the board, each drive's size and type, the adapter's addresses) |
