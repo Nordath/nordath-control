@@ -73,8 +73,8 @@ const PAGES = [
   { id: 'memory', label: 'Memory' },
   { id: 'storage', label: 'Storage' },
   { id: 'network', label: 'Network' },
-  { id: 'power', label: 'Power', sub: 'What the processor and the graphics card draw, what it costs, and what keeps the PC from resting.' },
   { id: 'board', label: 'Motherboard', sub: 'Temperatures, voltages and the power the PC draws.' },
+  { id: 'power', label: 'Power', sub: 'What the processor and the graphics card draw, what it costs, and what keeps the PC from resting.' },
   { id: 'settings', label: 'Settings', group: 'App', sub: 'How Nordath Control starts, when it warns you, the setup file and the remote view.' },
   { id: 'updates', label: 'Updates', sub: 'The drivers and the BIOS of this PC, beside the newest their makers offer.' },
   { id: 'maintenance', label: 'Maintenance', sub: 'Is a part hotter, or a fan slower, than it used to be at the same load?' },
@@ -383,12 +383,23 @@ function fixedRow() {
   return { el, update };
 }
 
+// what a control does, shown under it while the mouse or the keyboard is on it
+const tip = (text) => ({ 'data-tip': text, 'aria-description': text });
+const ABOUT = {
+  auto: 'The motherboard and the graphics card drive their own fans.',
+  'super silent': 'Every fan as slow as it can go. They speed up as the processor nears 80°C.',
+  silent: 'Slow fans, that speed up when a part gets hot.',
+  balanced: 'Between quiet and cool.',
+  performance: 'Fast fans, for the lowest temperatures.',
+  fixed: 'One speed for every fan.',
+};
+
 // the fan profiles: one click sets every fan Nordath Control can drive
 function profileBar() {
   if (!state.fans.some((f) => f.controllable)) return null;
   const p = state.profiles;
   const running = !!state.smart.running;
-  const bar = h('div', { class: 'profiles' }, h('span', { class: 'plabel' }, 'Fan profile'));
+  const bar = h('div', { class: 'profiles' });
   // while the benchmark runs no profile is in force, and choosing one asks whether to stop the benchmark
   const choose = (key) => {
     if (!running) return void api('/api/profile', { action: 'apply', name: key });
@@ -399,15 +410,17 @@ function profileBar() {
     };
     renderOverlay();
   };
-  const star = () => icon('northstar', 'star');
   const chip = (key, name, own) => {
     const on = !running && (key === 'fixed' ? fixedPercent(p.current) != null : p.current === key);
     if (key === 'smart') {
-      const ready = !!state.smart.made;
-      const b = h('button', { class: 'chip smartchip' + (on ? ' on' : ''), disabled: !ready, title: ready ? 'As quiet as the PC allows' : 'Run the benchmark first: Smart needs to learn this PC\'s cooling', onclick: () => choose(key) }, star(), name);
-      return h('span', { class: 'smartwrap', title: ready ? '' : 'Run the benchmark first: Smart needs to learn this PC\'s cooling' }, b);
+      // without its benchmark Smart cannot be chosen yet: its button runs it
+      const S = state.smart, mins = Math.round(S.seconds / 60);
+      const next = running ? 'Benchmark running' : S.made ? null : 'Run the benchmark';
+      const go = running ? () => { benchHidden = false; renderOverlay(); } : S.made ? () => choose(key) : () => askBenchmark(mins);
+      const about = S.blocked || `As quiet as this PC allows while the processor stays under ${S.target}°C. The fans follow the processor's power, so a short burst of work does not make them loud.` + (S.made ? '' : ` It first needs a ${mins}-minute benchmark that measures this PC's cooling.`);
+      return h('button', { class: 'chip smartchip' + (on ? ' on' : ''), disabled: !S.made && !running && !!S.blocked, ...tip(about), onclick: go }, icon('northstar', 'star'), name, next && h('span', { class: 'next' }, next));
     }
-    const b = h('button', { class: 'chip' + (on ? ' on' : ''), title: { fixed: 'One speed for every fan', 'super silent': 'Every fan as slow as it can go; they speed up as the processor nears 80°C' }[key] || '', onclick: () => { if (key !== 'fixed') choose(key); else if (!on) choose('fixed:' + fixedLast); } }, name);
+    const b = h('button', { class: 'chip' + (on ? ' on' : ''), ...tip(ABOUT[key] || 'A profile of your own.'), onclick: () => { if (key !== 'fixed') choose(key); else if (!on) choose('fixed:' + fixedLast); } }, name);
     if (!own) return b;
     const x = h('button', { class: 'chipx', title: 'Delete this profile', 'aria-label': 'Delete ' + name, onclick: (ev) => { ev.stopPropagation(); api('/api/profile', { action: 'delete', name: key }); } }, '×');
     return h('span', { class: 'chipwrap' + (on ? ' on' : '') }, b, x);
@@ -417,66 +430,72 @@ function profileBar() {
   // fans set one by one belong to no profile: Custom lights up then, and is grey the rest of the time (there is nothing to choose)
   const custom = !p.current && !running;
   const why = custom ? 'The fans are set one by one' : 'Lights up when you change the settings of a fan yourself';
-  bar.append(h('span', { class: 'smartwrap', title: why }, h('button', { class: 'chip' + (custom ? ' on' : ''), disabled: !custom, 'aria-pressed': String(custom) }, 'Custom')));
-  const name = h('input', { type: 'text', maxlength: 40, placeholder: 'Name', 'aria-label': 'Name of the profile' });
-  const save = h('button', { class: 'btn', onclick: async () => { if (name.value.trim()) { await api('/api/profile', { action: 'save', name: name.value.trim() }); name.value = ''; } } }, 'Save these speeds');
-  bar.append(h('span', { class: 'psave' }, name, save));
+  bar.append(h('button', { class: 'chip' + (custom ? ' on' : ''), disabled: !custom, 'aria-pressed': String(custom), ...tip(why) }, 'Custom'));
   const fixed = !running && fixedPercent(p.current) != null && state.fans.some((f) => f.controllable && !f.pump) ? fixedRow() : null;
-  if (fixed) bar.append(fixed.el);
-  const updateFixed = () => { if (fixed) fixed.update(); };
-  const sc = smartCard();
-  if (!sc) return { el: bar, update: updateFixed };
-  const box = h('div', { class: 'profilebox' }, bar, sc.el);
-  return { el: box, update() { updateFixed(); sc.update(); } };
+  const smart = smartPart(p.current);
+  const el = h('section', { class: 'section' }, h('h2', null, 'Fan profile'), bar, fixed && fixed.el, smart && smart.el);
+  return { el, update() { if (fixed) fixed.update(); if (smart) smart.update(); } };
 }
 
 // ---------- the Smart fan mode: a benchmark teaches Nordath Control this PC's cooling, then the fans follow what the processor is doing
-function smartCard() {
+let benchesShown = false;
+function askBenchmark(mins) {
+  const go = () => {
+    local = { title: 'Run the benchmark?', text: `The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile.`, buttons: [{ label: 'Cancel' }, { label: 'Start', primary: true, run: () => api('/api/smart', { action: 'start' }) }] };
+    renderOverlay();
+  };
+  const n = unplacedFans();
+  if (!n) return go();
+  local = { title: 'Some fans are not placed', text: `${n} of your fans ${n === 1 ? 'is' : 'are'} not placed in the case layout yet. Smart uses where the fans are to share the cooling between them, so placing every fan (Fans page, Case layout) gives better accuracy, better temperatures and less noise. You can place them first or start the benchmark anyway.`, buttons: [{ label: 'Start anyway', run: go }, { label: 'Place them first', run: () => { document.querySelector('.layout')?.scrollIntoView({ behavior: 'smooth' }); } }] };
+  renderOverlay();
+}
+
+// under the profiles: the benchmark while it runs or when it failed, and what Smart does while a fan is on it
+function smartPart(profile) {
   const S = state.smart;
   if (!state.fans.some((f) => f.controllable && f.zone !== 'gpu')) return null;
-  const status = h('p', { class: 'smartline' });
-  const actions = h('div', { class: 'field' });
-  const card = h('div', { class: 'card smart' }, h('div', { class: 'name' }, 'Smart cooling'), status, actions);
-  const mins = Math.round(S.seconds / 60);
+  const used = S.made && (profile === 'smart' || state.fans.some((f) => f.setting.mode === 'smart'));
+  if (!used && !S.running && !S.error) return null;
+  const mins = Math.round(S.seconds / 60), past = benchHistory();
+  const status = S.running ? h('p', { class: 'note' }) : null, facts = h('dl', { class: 'facts' }), actions = h('div', { class: 'field' });
+  const named = (id) => { const f = state.fans.find((x) => x.id === id); return f ? fanName(f) : id; };
   if (S.running) {
     actions.append(h('button', { class: 'btn', onclick: () => { benchHidden = false; renderOverlay(); } }, 'Show the details'), h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'cancel' }) }, 'Stop the benchmark'));
-  } else {
-    const run = h('button', { class: 'btn primary', disabled: !!S.blocked, onclick: () => { const go = () => { local = { title: 'Run the benchmark?', text: `The benchmark takes about ${mins} minutes. It loads the processor completely for most of that time and the fans change speed, so close other heavy programs and do not use the PC meanwhile.`, buttons: [{ label: 'Cancel' }, { label: 'Start', primary: true, run: () => api('/api/smart', { action: 'start' }) }] }; renderOverlay(); }; const n = unplacedFans(); if (!n) return go(); local = { title: 'Some fans are not placed', text: `${n} of your fans ${n === 1 ? 'is' : 'are'} not placed in the case layout yet. Smart uses where the fans are to share the cooling between them, so placing every fan (Fans page, Case layout) gives better accuracy, better temperatures and less noise. You can place them first or start the benchmark anyway.`, buttons: [{ label: 'Start anyway', run: go }, { label: 'Place them first', run: () => { document.querySelector('.layout')?.scrollIntoView({ behavior: 'smooth' }); } }] }; renderOverlay(); } }, S.made ? 'Run the benchmark again' : 'Run the benchmark');
-    actions.append(run);
-    if (S.made) actions.append(h('button', { class: 'btn', onclick: () => api('/api/smart', { action: 'forget' }) }, 'Forget it'));
+  } else if (S.made) {
+    actions.append(h('button', { class: 'btn', disabled: !!S.blocked, onclick: () => askBenchmark(mins) }, 'Run the benchmark again'));
+    if (past) actions.append(h('button', { class: 'btn', 'aria-expanded': String(benchesShown), onclick: () => { benchesShown = !benchesShown; render(true); } }, benchesShown ? 'Hide the benchmarks' : 'Show the benchmarks'));
+    actions.append(h('button', { class: 'btn danger', onclick: () => api('/api/smart', { action: 'forget' }) }, 'Forget it'));
   }
+  // what each header does for the cooling, the best first
+  const shares = S.made && !S.running && S.weights.length ? h('div', null, h('h4', null, 'What each fan header does for the cooling'),
+    h('div', { class: 'shares' }, [...S.weights].sort((a, b) => b.share - a.share).map((w) => {
+      const pc = Math.round(w.share * 100), fill = h('i'); fill.style.width = pc + '%';
+      return h('div', { class: 'share' }, h('span', null, named(w.id) + (S.aio.includes(w.id) ? ' (AIO)' : '')), h('span', { class: 'progress' }, fill), h('span', { class: 'value' }, pc + '%'));
+    })),
+    h('p', { class: 'hint2' }, 'Smart keeps the headers that do little slower. Say how many fans are on each in its Settings: that adds to the noise and cannot be read.')) : null;
   const update = () => {
     const s = state.smart;
-    if (s.running) {
-      status.textContent = s.running.text + '...';
-      return;
+    if (status && s.running) status.textContent = s.running.text + '...';
+    const rows = [];
+    if (s.error) rows.push(['The last benchmark failed', s.error]);
+    if (s.made && !s.running) {
+      rows.push(['Benchmark made on', s.made]);
+      if (s.percent != null) rows.push(['Case and cooler fans now', s.percent + '%' + (Math.abs(s.trim) >= 0.5 ? `, corrected by ${s.trim.toFixed(1)}°C` : '')]);
+      if (state.fans.some((f) => f.zone === 'gpu' && f.setting.mode === 'smart')) rows.push(["Graphics card's fans now", s.gpuPercent != null ? s.gpuPercent + '%' : 'Left to the card while it is cool']);
+      if (s.pumpFloor != null) rows.push(['Pump, at the least', s.pumpFloor + '%']);
+      if (s.aioNote) rows.push(['To look at', s.aioNote]);
     }
-    const lines = [];
-    if (s.error) lines.push('The last benchmark failed: ' + s.error);
-    if (s.blocked) lines.push(s.blocked);
-    else if (!s.made) lines.push(`Smart mode keeps the PC as quiet as it can be while the processor stays under ${s.target}°C. It first needs a ${mins}-minute benchmark that measures how this PC's cooling behaves.`);
-    else {
-      lines.push(`Benchmark made on ${s.made}. The fans on Smart follow the processor's power, not its temperature, so a short burst of work does not make them howl, and they slow down only after the processor has been calm for a while.`);
-      const named = (id) => (state.fans.find((f) => f.id === id) || { name: id }).name;
-      if (s.weights.length) lines.push('The benchmark tried each fan header on its own. Share of the cooling: ' + s.weights.map((w) => `${named(w.id)}${s.aio.includes(w.id) ? ' (AIO)' : ''} ${Math.round(w.share * 100)}%`).join(', ') + ". Smart keeps the headers that do little slower; say how many fans are on each in its settings, since that adds to the noise and cannot be read.");
-      if (s.aioNote) lines.push(s.aioNote);
-      if (s.pumpFloor != null) lines.push(`The pump is asked ${s.pumpFloor}% at the least` + (s.pumpFloor < 65 ? ': a slower pump cost next to nothing in the benchmark.' : '.'));
-      if (s.percent != null) lines.push(`Asking ${s.percent}% of the case and cooler fans now` + (Math.abs(s.trim) >= 0.5 ? ` (the model is correcting itself by ${s.trim.toFixed(1)}°C).` : '.'));
-      if (state.fans.some((f) => f.zone === 'gpu' && f.setting.mode === 'smart')) lines.push(s.gpuPercent != null ? `The graphics card's fans: ${s.gpuPercent}%.` : "The graphics card's fans are left to the card while it is cool.");
-    }
-    status.textContent = lines.join(' ');
+    facts.replaceChildren(...rows.flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)]));
   };
   update();
-  const past = benchHistory();
-  if (past) card.append(past);
-  return { el: card, update };
+  return { el: h('div', { class: 'smart' }, status, facts, shares, actions, past && benchesShown ? past : null), update };
 }
 
 // the benchmarks made so far on one chart (the cooling at each fan speed: lower is better), and what changed since the one before
 function benchHistory() {
   const runs = state.benchRuns || [];
   if (!runs.length) return null;
-  const W = 560, H = 170, L = 44, B = 22, T = 10, R = 12;
+  const W = 560, H = 170, L = 44, B = 22, T = 10, R = 24;
   const rs = runs.flatMap((r) => r.resistance.map((p) => p[1]));
   const lo = Math.min(...rs) * 0.9, hi = Math.max(...rs) * 1.05;
   const x = (p) => L + (p / 100) * (W - L - R), y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
@@ -652,26 +671,34 @@ function layoutSection() {
   }
   const placed = new Map();
   headers.forEach((hd) => (lay.fans[hd.id] || []).forEach((p, k) => { if (p.slot && slotIds.has(p.slot)) placed.set(p.slot, { header: hd, k, p }); }));
-  // one chip for each header with fans left to place, and how many are left
-  const waiting = headers.filter((hd) => !hd.ignored).map((hd) => ({ hd, left: Math.max(0, hd.count - (lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length) })).filter((w) => w.left > 0);
+  // one chip for each header that is watched, and how many of its fans are left to place
+  const toPlace = headers.filter((hd) => !hd.ignored).map((hd) => ({ hd, left: Math.max(0, hd.count - (lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length) }));
 
   const sec = h('section', { class: 'section layout' }, h('h2', null, 'Case layout'),
-    h('p', { class: 'note' }, 'Say how many fans each side of your case has, then drag each fan from below onto the place it is in. Smart uses it to share the cooling between headers, to help a hot graphics card and to keep the air in and out balanced. Turn the case with the mouse. If an AIO (a liquid cooler) cools your processor, say which fans are on its radiator.'));
-  sec.append(h('div', { class: 'field' },
-    h('label', null, 'Front on the'),
-    h('select', { 'aria-label': 'Which side of the view the front of the case is on', onchange: (e) => edit((n) => { n.frontRight = e.target.value === 'right'; }) }, [['left', 'left'], ['right', 'right']].map(([v, t]) => h('option', { value: v, selected: (v === 'right') === !!lay.frontRight }, t))),
-    h('label', { class: 'second' }, 'Graphics card'),
-    h('select', { 'aria-label': 'Graphics card position', onchange: (e) => edit((n) => { n.gpu = e.target.value; }) }, MOUNTS.map(([v, t]) => h('option', { value: v, selected: v === lay.gpu }, t))),
-    ...(lay.gpu === 'none' ? [] : [h('label', { class: 'second' }, 'Fans on it'),
-      h('select', { 'aria-label': 'Number of fans on the graphics card', onchange: (e) => edit((n) => { n.gpuFans = +e.target.value; }) }, [1, 2, 3].map((n) => h('option', { value: n, selected: n === cs.gpuFans }, String(n))))])));
-  sec.append(h('div', { class: 'field' }, h('label', null, 'Fans on the'),
-    ...cd.rows.flatMap((r) => [h('label', { class: 'second' }, r.label),
-      h('select', { 'aria-label': r.label + ': number of fans', onchange: (e) => edit((n) => { n.counts = { ...(n.counts || {}), [r.key]: +e.target.value }; }) },
-        Array.from({ length: r.max + 1 }, (_, i) => h('option', { value: i, selected: i === countOf(r, lay) }, String(i))))])));
+    h('p', { class: 'note' }, 'Say how many fans each side of your case has, then drag each fan from below onto the place it is in. Click a placed fan to turn it round or take it out, and turn the case with the mouse. Smart uses all of it to share the cooling between the fans.'));
+  const pair = (label, name, choices, now, change) => h('label', { class: 'pair' }, h('span', null, label),
+    h('select', { 'aria-label': name, onchange: (e) => edit((n) => change(n, e.target.value)) }, choices.map(([v, t]) => h('option', { value: v, selected: String(v) === String(now) }, t))));
+  // the radiator takes the whole side: its fans, and those placed there later, are on it until one is taken off by hand
+  const moveRadiator = (n, side) => {
+    n.radiator = side || null;
+    const row = cd.rows.find((r) => r.key === side);
+    if (row && !countOf(row, n)) n.counts = { ...(n.counts || {}), [side]: Math.min(3, row.max) };
+    for (const p of Object.values(n.fans).flat()) p.aio = !!side && !!p.slot && p.slot[0] === side[0];
+  };
+  sec.append(h('div', { class: 'choices' },
+    h('h3', null, 'The case'),
+    h('div', { class: 'pairs' }, pair('Front on the', 'Which side of the view the front of the case is on', [['left', 'left'], ['right', 'right']], lay.frontRight ? 'right' : 'left', (n, v) => { n.frontRight = v === 'right'; }),
+      pair('Graphics card', 'Graphics card position', MOUNTS, lay.gpu, (n, v) => { n.gpu = v; }),
+      lay.gpu === 'none' ? null : pair('Fans on the card', 'Number of fans on the graphics card', [1, 2, 3].map((n) => [n, n]), cs.gpuFans, (n, v) => { n.gpuFans = +v; })),
+    h('h3', null, 'Liquid cooler (AIO)'),
+    h('div', { class: 'pairs' }, pair('Radiator', 'Which side of the case the radiator is on', [['', 'No AIO'], ...cd.rows.map((r) => [r.key, r.label])], lay.radiator || '', moveRadiator)),
+    h('p', { class: 'hint2' }, lay.radiator ? 'It is as long as the fans of that side. If one of them is beside the radiator, click it in the view and take it off the AIO.' : 'If a liquid cooler cools your processor, say where its radiator is.'),
+    h('h3', null, 'Fans on each side'),
+    h('div', { class: 'pairs' }, cd.rows.map((r) => pair(r.label, r.label + ': number of fans', Array.from({ length: r.max + 1 }, (_, i) => [i, i]), countOf(r, lay), (n, v) => { n.counts = { ...(n.counts || {}), [r.key]: +v }; })))));
 
-  // the fans on the AIO's radiator: one placed fan (its place), or every placed fan of a header
-  const onAio = (id, on, slot) => edit((n) => { for (const p of n.fans[id] || []) if (!slot || p.slot === slot) p.aio = on; });
-  const aioSwitch = (on, label, off, run) => h('button', { class: 'switch' + (on === true ? ' on' : ''), role: 'switch', 'aria-checked': on === true, 'aria-label': label, title: off || label, disabled: !!off, onclick: () => run(on !== true) });
+  // whether one placed fan is on the AIO's radiator: only a fan of the radiator's side can be
+  const onAio = (id, on, slot) => edit((n) => { for (const p of n.fans[id] || []) if (p.slot === slot) p.aio = on; });
+  const aioSwitch = (on, label, run) => h('button', { class: 'switch' + (on ? ' on' : ''), role: 'switch', 'aria-checked': on, 'aria-label': label, onclick: () => run(!on) });
   const ui = { drag: null, hover: null };
   const fxs = lay.frontRight ? -1 : 1;
   const canvas = h('canvas', { class: 'caseview', role: 'img', 'aria-label': 'The case in 3D, with the places for its fans. Drag a fan onto a place.' });
@@ -682,7 +709,7 @@ function layoutSection() {
     h('div', { class: 'fphead' }, h('span', { class: 'dotn', style: { background: TINTS[headers.indexOf(chosen.header) % TINTS.length] } }, String(headers.indexOf(chosen.header) + 1)), fanLabel(chosen.header),
       h('button', { class: 'x', title: 'Close', 'aria-label': 'Close', onclick: () => { layoutSelected = null; render(true); } }, icon('close'))),
     h('div', { class: 'fpflow' }, chosen.p.flow === 'intake' ? 'Takes air in' : 'Sends air out'),
-    h('div', { class: 'fpaio' }, h('span', null, "On the AIO's radiator"), aioSwitch(!!chosen.p.aio, "This fan is on the AIO's radiator", '', (on) => onAio(chosen.header.id, on, layoutSelected))),
+    lay.radiator && layoutSelected[0] === lay.radiator[0] && h('div', { class: 'fpaio' }, h('span', null, "On the AIO's radiator"), aioSwitch(!!chosen.p.aio, "This fan is on the AIO's radiator", (on) => onAio(chosen.header.id, on, layoutSelected))),
     h('div', { class: 'fpbtns' },
       h('button', { class: 'btn small', onclick: () => edit((n) => { const p = n.fans[chosen.header.id].find((q) => q.slot === layoutSelected); p.flow = p.flow === 'intake' ? 'exhaust' : 'intake'; }) }, 'Turn around'),
       h('button', { class: 'btn small', onclick: () => { const id = layoutSelected; layoutSelected = null; edit((n) => { n.fans[chosen.header.id] = n.fans[chosen.header.id].filter((p) => p.slot !== id); if (!n.fans[chosen.header.id].length) delete n.fans[chosen.header.id]; }); } }, 'Take it out'))) : null;
@@ -717,7 +744,7 @@ function layoutSection() {
       const target = cs.slots.find((s) => s.id === ui.hover);
       ui.drag = null; ui.hover = null;
       if (target) {
-        edit((n) => { (n.fans[fan.header.id] = n.fans[fan.header.id] || []).push({ face: target.face, flow: target.flow, angle: target.angle, x: target.x, y: target.y, slot: target.id }); });
+        edit((n) => { (n.fans[fan.header.id] = n.fans[fan.header.id] || []).push({ face: target.face, flow: target.flow, angle: target.angle, x: target.x, y: target.y, slot: target.id, aio: !!lay.radiator && target.id[0] === lay.radiator[0] }); });
         layoutSelected = target.id;
       }
       redraw();
@@ -750,22 +777,12 @@ function layoutSection() {
     sec.append(h('div', { class: 'advice' }, h('div', { class: 'plabel' }, 'Airflow'), advice.map((a) => h('div', { class: 'advrow' }, h('span', null, a.text), a.slot ? h('button', { class: 'btn small', onclick: () => flipAt(a.slot) }, 'Turn around') : null))));
   }
 
-  // what is left to place
-  if (waiting.length) tray.append(...waiting.map(({ hd, left }) => h('div', { class: 'chipfan', title: fanName(hd) + ': drag a fan onto a place (' + left + ' left)', onpointerdown: (ev) => begin(ev, { header: hd }) }, h('span', { class: 'dotn', style: { background: TINTS[headers.indexOf(hd) % TINTS.length] } }, String(headers.indexOf(hd) + 1)), hd.name, h('span', { class: 'xn' }, left + ' left'))));
-  else tray.append(h('span', { class: 'allset' }, 'Every fan is placed. Drag one back here to take it out.'));
-  sec.append(h('div', { class: 'traywrap' }, h('div', { class: 'plabel' }, 'Fans to place'), tray));
-  // every fan header, as on the list above: its name and number of fans, the ones that read 0 RPM dimmed, with the way back to watching them
-  const aioCell = (hd) => {
-    const mine = (lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)), n = mine.filter((p) => p.aio).length;
-    return h('span', { class: 'kaio' }, n && n < mine.length ? `${n} on the AIO` : 'On the AIO', aioSwitch(n > 0 && n === mine.length, `${fanName(hd)}: every fan is on the AIO's radiator`, mine.length ? '' : 'Place this fan in the case first', (on) => onAio(hd.id, on)));
-  };
-  sec.append(h('div', { class: 'key' }, headers.map((hd, i) => h('div', { class: 'keyrow' + (hd.ignored ? ' off' : '') },
-    h('span', { class: 'dotn', style: { background: TINTS[i % TINTS.length] } }, String(i + 1)),
-    h('span', { class: 'kname' }, fanLabel(hd)),
-    h('span', { class: 'kplaced' }, `${(lay.fans[hd.id] || []).filter((p) => placed.has(p.slot)).length} of ${hd.count} placed`),
-    aioCell(hd),
-    h('span', { class: 'krpm' }, hd.rpm == null ? '' : `${hd.rpm} RPM`)))));
-  sec.append(h('p', { class: 'hint2' }, 'A blue arrow takes air in, a grey one sends it out; click a placed fan to turn it round, put it on the AIO or take it out (to move one, take it out first). The fans on the AIO carry the heat of the processor out: the benchmark tests them together, and Smart counts on them first. A header has as many fans as you say in its Settings (X2, X3...). Fans that stay unplaced count like the ones that are.'));
+  // every fan stays listed, those that are all in the case too
+  for (const { hd, left } of toPlace) {
+    tray.append(h('div', { class: 'chipfan' + (left ? '' : ' done'), title: left ? 'Drag it onto a place' : 'All in the case: click one there to take it out', onpointerdown: left ? (ev) => begin(ev, { header: hd }) : null },
+      h('span', { class: 'dotn', style: { background: TINTS[headers.indexOf(hd) % TINTS.length] } }, String(headers.indexOf(hd) + 1)), fanName(hd), h('span', { class: 'xn' }, left ? `${left} of ${hd.count} left` : hd.count > 1 ? `all ${hd.count} placed` : 'placed')));
+  }
+  sec.append(h('div', { class: 'traywrap' }, h('h3', null, 'Fans to place'), tray));
   requestAnimationFrame(() => requestAnimationFrame(() => scene.render()));
   window.addEventListener('resize', redraw, { once: true });
   return sec;
@@ -1154,16 +1171,25 @@ function paintSwatch(el, l) {
 
 const PRESETS = ['#ff2d2d', '#ff8a1f', '#ffd21f', '#37e02e', '#1fe0d0', '#2d6bff', '#8a2dff', '#ff2dc8', '#ffffff'];
 
+// a light on the page: its swatch and what it is set to, kept in step with the program while it is not being changed here
 function lightTile(zone) {
   const l = JSON.parse(JSON.stringify(zone.light));
   const sw = h('div', { class: 'swatch' });
   const st = h('div', { class: 'lstate' });
-  const refresh = () => {
+  let touched = 0;
+  const show = () => {
     paintSwatch(sw, l);
-    st.textContent = l.effect === 'off' ? 'Off' : `${EFFECTS.find((e) => e[0] === l.effect)[1]} · ${l.brightness}%`;
+    st.textContent = l.effect === 'off' ? 'Off' : [EFFECTS.find((e) => e[0] === l.effect)[1], NO_COLOR.includes(l.effect) ? null : hex(l.color).toUpperCase(), l.brightness + '%'].filter(Boolean).join(' · ');
   };
-  refresh();
-  return h('button', { class: 'light', onclick: () => openPanel('light:' + zone.id, zone.name, lightPanel(zone, l, refresh)) }, sw, h('div', { class: 'ltext' }, h('div', { class: 'name' }, zone.name), st));
+  show();
+  const changed = () => { touched = Date.now(); show(); };
+  const el = h('button', { class: 'light', onclick: () => openPanel('light:' + zone.id, zone.name, lightPanel(zone, l, changed)) }, sw, h('div', { class: 'ltext' }, h('div', { class: 'name' }, zone.name), st));
+  return { el, update(now) {
+    // an answer asked for before the last move would pull the colour back
+    if (!now || Date.now() - touched < 2500 || (panel && panel.id === 'light:' + zone.id)) return;
+    Object.assign(l, JSON.parse(JSON.stringify(now)));
+    show();
+  } };
 }
 
 // colours: the picker works in hue, saturation and value
@@ -1286,45 +1312,47 @@ function lightPanel(zone, l, changed) {
       r.addEventListener('input', () => { l.brightness = +r.value; v.textContent = r.value + '%'; apply(); send(); });
       body.append(h('div', { class: 'field' }, h('label', null, 'Brightness'), r, v));
     }
+    if (zone.match && usesColor()) body.append(matchPart(zone));
   }
   build();
   apply();
   return { el };
 }
 
-function lightingPage(root) {
-  if (!state.lights.length) root.append(emptyCard('No lights', 'No light Nordath Control can drive was found.'));
-  else {
-    root.append(scenesSection());
-    const first = state.lights[0];
-    root.append(h('section', { class: 'section' }, h('h2', null, 'All lights'),
-      h('p', { class: 'note' }, 'The same effect and colour on every light of the PC at once.'),
-      h('div', { class: 'lights' }, lightTile({ id: '*', name: 'Every light', device: 'All', light: first.light }))));
-  }
-  const devices = [...new Set(state.lights.map((z) => z.device))];
-  for (const d of devices)
-    root.append(h('section', { class: 'section' }, h('h2', null, d), h('div', { class: 'lights' }, state.lights.filter((x) => x.device === d).map(lightTile))));
-  if (state.lights.length && state.sensors.some((s) => s.kind === 'temp')) root.append(followSection());
-  if (state.notes.length)
-    root.append(h('section', { class: 'section' }, h('h2', null, 'Seen, but not driven'), h('ul', { class: 'bullets' }, state.notes.map((n) => h('li', null, n)))));
-  return () => {};
+// the same colour does not look the same on every LED: each light can give a little less of its red, green or blue
+let matchShown = false;
+function matchPart(zone) {
+  const m = zone.match;
+  const send = throttle(() => api('/api/light/match', { id: zone.id, match: m }), 120);
+  const rows = h('div', { hidden: !matchShown }, h('p', null, 'The colour code is the same, but each maker\'s LEDs show it their own way. If this light looks too red, too green or too blue beside the others, lower that one until they match. The code stays as it is.'),
+    ...['Red', 'Green', 'Blue'].map((name, i) => {
+      const v = h('span', { class: 'value' }, m[i] + '%'), r = h('input', { type: 'range', min: 20, max: 100, value: m[i], 'aria-label': name + ' this light gives' });
+      r.addEventListener('input', () => { m[i] = +r.value; v.textContent = r.value + '%'; send(); });
+      return h('div', { class: 'field' }, h('label', null, name), r, v);
+    }));
+  const b = h('button', { class: 'btn small', 'aria-expanded': String(matchShown), onclick: () => { matchShown = !matchShown; rows.hidden = !matchShown; b.setAttribute('aria-expanded', String(matchShown)); } }, 'Match it to the other lights');
+  return h('div', { class: 'matchpart' }, b, rows);
 }
 
-// scenes: every light and a fan profile, kept under a name
-function scenesSection() {
-  const bar = h('div', { class: 'scenes' });
-  for (const s of state.scenes) {
-    const b = h('button', { class: 'chip', title: s.profile ? 'The lights and the ' + profileLabel(s.profile) + ' fan profile' : 'The lights', onclick: () => api('/api/scene', { action: 'apply', name: s.name }) }, s.name);
-    const x = h('button', { class: 'chipx', title: 'Delete this scene', 'aria-label': 'Delete ' + s.name, onclick: () => api('/api/scene', { action: 'delete', name: s.name }) }, '×');
-    bar.append(h('span', { class: 'chipwrap' }, b, x));
+function lightingPage(root) {
+  const tiles = [];
+  if (!state.lights.length) root.append(emptyCard('No lights', 'No light Nordath Control can drive was found.'));
+  else {
+    const same = state.sameLight;
+    const tile = (zone, now) => { const t = lightTile(zone); tiles.push([t, now]); return t.el; };
+    const own = (z) => () => state.lights.find((x) => x.id === z.id)?.light;
+    const modes = h('div', { class: 'seg fit', role: 'group', 'aria-label': 'How the lights are set' }, [[true, 'One colour for all'], [false, 'Individual colours']].map(([v, name]) =>
+      h('button', { class: same === v ? 'on' : '', 'aria-pressed': String(same === v), onclick: () => { if (same === v) return; state.sameLight = v; api('/api/light/same', { same: v }); render(); } }, name)));
+    root.append(h('section', { class: 'section' }, h('h2', null, 'Lights'), modes,
+      h('p', { class: 'note' }, same ? 'Every light has the same effect, colour and brightness, and so does one you add later.' : 'Each light has its own effect, colour and brightness. Click one to change it.'),
+      same ? h('div', { class: 'lights' }, tile({ id: '*', name: 'Every light', light: state.everyLight || state.lights[0].light }, () => state.everyLight)) : null,
+      same ? null : h('div', { class: 'lights' }, state.lights.map((z) => tile(z, own(z))))));
   }
-  const name = h('input', { type: 'text', maxlength: 40, placeholder: 'Name', 'aria-label': 'Name of the scene' });
-  const save = h('button', { class: 'btn', onclick: async () => { if (name.value.trim() && (await api('/api/scene', { action: 'save', name: name.value.trim() }))) name.value = ''; } }, 'Save the lights as a scene');
-  name.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') save.click(); });
-  const note = state.scenes.length
-    ? 'Click a scene to set every light, and the fan profile that went with it.'
-    : 'Set your lights, then keep them (and the fan profile that is chosen) as a scene: Gaming, Night, Work...';
-  return h('section', { class: 'section' }, h('h2', null, 'Scenes'), h('p', { class: 'note' }, note), bar, h('div', { class: 'field' }, name, save));
+  if (state.lights.length && state.sensors.some((s) => s.kind === 'temp')) root.append(followSection());
+  if (state.lights.length) root.append(dangerSection(state.follow));
+  if (state.notes.length)
+    root.append(h('section', { class: 'section' }, h('h2', null, 'Seen, but not driven'), h('ul', { class: 'bullets' }, state.notes.map((n) => h('li', null, n)))));
+  return () => { for (const [t, now] of tiles) t.update(now()); };
 }
 
 // lights that take their colour from a temperature
@@ -1342,36 +1370,35 @@ function followSection() {
   const sw = h('button', { class: 'switch' + (F.on ? ' on' : ''), role: 'switch', 'aria-checked': F.on, 'aria-label': 'Lights follow a temperature', onclick: () => send(!F.on) });
   for (const el of [sensor, low, high, cool, hot]) el.addEventListener('change', () => { if (F.on) send(true); });
   return h('section', { class: 'section' }, h('h2', null, 'Follow a temperature', sw),
-    h('p', { class: 'note' }, 'Every light takes its colour from a temperature: the cool colour at or under the first value, the hot colour at or over the second, a blend between. Choosing a scene or turning this off gives the lights back to you.'),
+    h('p', { class: 'note' }, 'Every light takes its colour from a temperature: the cool colour at or under the first value, the hot colour at or over the second, a blend between. Turning this off gives the lights back to you.'),
     h('div', { class: 'field' }, h('label', null, 'Temperature'), sensor),
     h('div', { class: 'field' }, h('label', null, 'Cool at'), low, h('span', { class: 'value' }, '°C'), cool),
     h('div', { class: 'field' }, h('label', null, 'Hot at'), high, h('span', { class: 'value' }, '°C'), hot),
-    zoneRules(F), dangerRow(F));
+    F.on ? zoneRules(F) : null);
 }
 
-// a ready-made rule, or none, for one light; "Same as above" keeps the general rule
+// one light can follow something else, or nothing
 function zoneRules(F) {
-  if (state.lights.length < 2) return h('span');
+  if (state.lights.length < 2) return null;
   const send = (zones) => api('/api/follow/zones', { zones, dangerRed: F.dangerRed });
-  const pick = (z) => h('select', { 'aria-label': 'Rule for ' + z.name, onchange: (e) => {
+  const pick = (z) => h('select', { 'aria-label': 'What ' + z.name + ' does', onchange: (e) => {
     const zones = { ...F.zones };
     if (e.target.value) zones[z.id] = e.target.value; else delete zones[z.id];
     send(zones);
-  } }, [h('option', { value: '' }, 'Same as above'), h('option', { value: 'off', selected: F.zones[z.id] === 'off' }, 'Leave alone'),
+  } }, [h('option', { value: '' }, 'Follows the temperature above'), h('option', { value: 'off', selected: F.zones[z.id] === 'off' }, 'Keeps its own colour'),
     ...F.presets.map((p) => h('option', { value: p.id, selected: F.zones[z.id] === p.id }, p.name))]);
-  return h('div', null, h('h3', null, 'Each light'),
-    h('p', { class: 'note' }, 'Give a light its own ready-made rule, or leave it out. This works while following a temperature is on.'),
-    ...state.lights.map((z) => h('div', { class: 'field' }, h('label', null, z.name), pick(z))));
+  return h('div', { class: 'part' }, h('h3', null, 'Exceptions'),
+    h('p', { class: 'note' }, 'Every light follows the temperature above. Choose here the ones that should do something else: keep their own colour, or follow another part with ready-made colours.'),
+    h('div', { class: 'rules' }, state.lights.map((z) => h('div', { class: 'rule' }, h('span', null, z.name), pick(z)))));
 }
 
 // the lights go red and breathe while a warning lasts
-function dangerRow(F) {
+function dangerSection(F) {
   const sw = h('button', { class: 'switch' + (F.dangerRed ? ' on' : ''), role: 'switch', 'aria-checked': F.dangerRed, 'aria-label': 'Red lights on a warning',
     onclick: () => api('/api/follow/zones', { zones: F.zones, dangerRed: !F.dangerRed }) });
-  return h('div', { class: 'dev roomy' },
-    h('div', { class: 'meta' }, h('div', { class: 'n' }, 'Red on a warning'),
-      h('div', { class: 's' }, 'Every light turns red and breathes while a warning lasts (a danger temperature, a fan that stopped, a part that slows down from the heat), then goes back to what it was.')),
-    h('button', { class: 'btn', onclick: () => api('/api/danger/preview') }, 'Preview'), sw);
+  return h('section', { class: 'section' }, h('h2', null, 'Red on a warning', sw),
+    h('p', { class: 'note' }, 'Every light turns red and breathes while a warning lasts (a danger temperature, a fan that stopped, a part that slows down from the heat), then goes back to what it was.'),
+    h('div', { class: 'field' }, h('button', { class: 'btn', onclick: () => api('/api/danger/preview') }, 'Preview')));
 }
 
 // the brightness of the screens that answer on their cable (DDC/CI)
@@ -1437,10 +1464,10 @@ function updatesPage(root) {
   const busy = U.checking || running;
   const waiting = U.items.filter((i) => i.standing === 'newer').length;
   root.append(h('section', { class: 'section' },
-    h('p', { class: 'note' }, 'Nordath Control looks only when you ask. The makers are then told which part they are asked about: ASUS the model of the motherboard, NVIDIA the model of the card. Windows Update is asked too, on any PC.'),
-    U.available ? null : h('p', { class: 'note' }, 'Updates can only be looked for on Windows.'),
     h('div', { class: 'field' }, h('button', { class: 'btn' + (U.checked ? '' : ' primary'), disabled: busy || !U.available, onclick: () => api('/api/updates/check') }, U.checking ? 'Looking...' : U.checked ? 'Look again' : 'Look for updates'),
-      U.checking ? h('span', { class: 'note inline' }, 'Windows Update can take a minute.') : null)));
+      U.checking ? h('span', { class: 'note inline' }, 'Windows Update can take a minute.') : null),
+    h('p', { class: 'note' }, 'Nordath Control looks only when you ask. The makers are then told which part they are asked about: ASUS the model of the motherboard, NVIDIA the model of the card. Windows Update is asked too, on any PC.'),
+    U.available ? null : h('p', { class: 'note' }, 'Updates can only be looked for on Windows.')));
   // what an install is doing is said on the line of the update itself
   let bar = null;
   const jobParts = (item) => {
@@ -1748,15 +1775,20 @@ function closePanel() {
 let overlaySig = '';
 let bench = null;
 let benchHidden = false;
+// a window over the page, as on the website: its title beside a cross (when it can be closed), its text, then its buttons
+function dialog(title, close, ...body) {
+  return h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title },
+    h('div', { class: 'phead' }, h('h3', null, title), close && h('button', { class: 'x', 'aria-label': 'Close', onclick: close }, icon('close'))), ...body);
+}
 function renderOverlay() {
   const ov = $('#overlay');
   let box = null, sig = '';
   const m = state && state.usb.modal;
   if (gone) {
-    box = h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control has quit'), h('p', null, 'You can close this window. Start Nordath Control again to bring it back.'));
+    box = dialog('Nordath Control has quit', null, h('p', null, 'You can close this window. Start Nordath Control again to bring it back.'));
     sig = 'gone';
   } else if (state && state.terms && !state.terms.accepted) {
-    box = h('div', { class: 'dialog', role: 'dialog', 'aria-modal': 'true' }, h('h3', null, 'Before you start'), ...state.terms.text.map((t) => h('p', null, t)),
+    box = dialog('Before you start', null, ...state.terms.text.map((t) => h('p', null, t)),
       h('div', { class: 'buttons' }, h('button', { class: 'btn primary', onclick: () => api('/api/terms', { version: state.terms.version }) }, 'I understand and accept')));
     sig = 'terms';
   } else if (state && state.smart.running && !benchHidden) {
@@ -1766,20 +1798,20 @@ function renderOverlay() {
   } else if (m) {
     const u = state.usb.update || {};
     const tag = u.tag || '';
-    const close = (label = 'Close') => h('button', { class: 'btn primary', onclick: () => api('/api/update/dismiss') }, label);
-    if (m.stage === 'current') box = h('div', { class: 'dialog' }, h('h3', null, 'Nordath Control is up to date'), h('p', null, `You have the newest version, ${state.version}.`), h('div', { class: 'buttons' }, close()));
-    else if (m.stage === 'unreachable') box = h('div', { class: 'dialog' }, h('h3', null, "Can't check for updates"), h('p', null, 'GitHub could not be reached. Check your connection and try again.'), h('div', { class: 'buttons' }, close()));
-    else if (m.stage === 'error') box = h('div', { class: 'dialog' }, h('h3', null, 'Update failed'), h('p', null, m.text), h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: () => api('/api/update/page') }, 'Open the release page'), close()));
+    const close = () => h('button', { class: 'btn', onclick: () => api('/api/update/dismiss') }, 'Close');
+    if (m.stage === 'current') box = dialog('Nordath Control is up to date', () => api('/api/update/dismiss'), h('p', null, `You have the newest version, ${state.version}.`), h('div', { class: 'buttons' }, close()));
+    else if (m.stage === 'unreachable') box = dialog("Can't check for updates", () => api('/api/update/dismiss'), h('p', null, 'GitHub could not be reached. Check your connection and try again.'), h('div', { class: 'buttons' }, close()));
+    else if (m.stage === 'error') box = dialog('Update failed', () => api('/api/update/dismiss'), h('p', null, m.text), h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: () => api('/api/update/page') }, 'Open the release page'), close()));
     else if (m.stage === 'busy') {
       const bar = h('i');
       bar.style.width = Math.round((m.progress || 0) * 100) + '%';
-      box = h('div', { class: 'dialog' }, h('h3', null, 'Updating'), h('p', null, m.text), h('div', { class: 'progress' }, bar), h('p', null, 'Please do not close Nordath Control.'), h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: () => api('/api/update/cancel') }, 'Cancel')));
+      box = dialog('Updating', null, h('p', null, m.text), h('div', { class: 'progress' }, bar), h('p', null, 'Please do not close Nordath Control.'), h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: () => api('/api/update/cancel') }, 'Cancel')));
     } else
-      box = h('div', { class: 'dialog' }, h('h3', null, `Nordath Control ${tag} is out`), u.notes ? h('div', { class: 'notes' }, u.notes) : null, h('p', null, 'Nordath Control closes, puts the new version in its place and opens again. The devices you blocked stay blocked.'),
+      box = dialog(`Nordath Control ${tag} is out`, () => api('/api/update/dismiss'), u.notes ? h('div', { class: 'notes' }, u.notes) : null, h('p', null, 'Nordath Control closes, puts the new version in its place and opens again. The devices you blocked stay blocked.'),
         h('div', { class: 'buttons' }, h('button', { class: 'btn', onclick: () => api('/api/update/dismiss') }, 'Later'), h('button', { class: 'btn primary', disabled: !u.canInstall, onclick: () => api('/api/update/run') }, 'Update now')));
     sig = JSON.stringify(m);
   } else if (local) {
-    box = h('div', { class: 'dialog', role: 'dialog' }, h('h3', null, local.title), h('p', null, local.text),
+    box = dialog(local.title, () => { local = null; renderOverlay(); }, h('p', null, local.text),
       h('div', { class: 'buttons' }, local.buttons.map((b) => h('button', { class: 'btn' + (b.danger ? ' danger' : '') + (b.primary ? ' primary' : ''), onclick: () => { const run = b.run; local = null; renderOverlay(); if (run) run(); } }, b.label))));
     sig = 'local:' + local.title;
   } else if (panel) {
@@ -1802,7 +1834,7 @@ function signature() {
     case 'fans': return (S.benchRuns || []).length + S.fans.map((f) => f.count).join('') + (fixedPercent(S.profiles.current) == null ? S.profiles.current : 'fixed') + S.profiles.own.join() + (S.smart.made || '') + !!S.smart.running + (S.smart.error || '') + (S.smart.blocked || '') + '|' + S.fans.map((f) => f.id + f.controllable + f.zone).join() + '|' + JSON.stringify(S.board) + S.gpuFans + (S.driver ? S.driver.state + (S.driver.error || '') : '') + JSON.stringify(S.layout.settings) + JSON.stringify(S.layout.advice) + layoutSelected;
     case 'dashboard': return S.sensors.map((s) => s.id).join() + '|' + (S.driver ? S.driver.state + (S.driver.error || '') : '');
     case 'processor': case 'graphics': case 'memory': case 'storage': case 'network': case 'board': return S.sensors.map((s) => s.id).join() + '|' + S.facts.map((f) => f.group + f.label).join();
-    case 'lighting': return S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + S.scenes.map((x) => x.name).join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
+    case 'lighting': return S.sameLight + '|' + S.lights.map((z) => z.id).join() + '|' + S.notes.join() + '|' + JSON.stringify(S.follow) + '|' + S.profiles.own.join() + S.sensors.filter((s) => s.kind === 'temp').length;
     case 'mcp': return S.mcp.enabled + S.mcp.key;
     case 'settings': return JSON.stringify(S.options) + JSON.stringify(S.remote);
     case 'check': return JSON.stringify(S.check);
@@ -1872,13 +1904,13 @@ async function poll() {
     if (!gone) render();
     if (sessionStorage.getItem('nordath-restarted')) {
       sessionStorage.removeItem('nordath-restarted');
-      local = { title: 'Nordath Control restarted', text: 'The drivers, the lights, the sensors and the tray were opened anew.', buttons: [{ label: 'Close', primary: true }] };
+      local = { title: 'Nordath Control restarted', text: 'The drivers, the lights, the sensors and the tray were opened anew.', buttons: [{ label: 'Close' }] };
       renderOverlay();
     }
     const updated = sessionStorage.getItem('nordath-updated');
     if (updated) {
       sessionStorage.removeItem('nordath-updated');
-      local = { title: 'Nordath Control is updated', text: `You now have version ${updated}.`, buttons: [{ label: 'Close', primary: true }] };
+      local = { title: 'Nordath Control is updated', text: `You now have version ${updated}.`, buttons: [{ label: 'Close' }] };
       renderOverlay();
     }
   } catch (e) {
